@@ -1,5 +1,7 @@
 """StewardshipService implementation for the AMOS service facade."""
 
+from heapq import nsmallest
+
 from ._service_support import (
     Any,
     EvidenceWindow,
@@ -1118,11 +1120,6 @@ class StewardshipService:
             for edge in self.store.list_edges()
             if edge["source_ref"] in atom_refs or edge["target_ref"] in atom_refs
         ]
-        visible_evidence = [
-            record
-            for record in self.store.list_evidence()
-            if maintenance_scope_visible(record.get("scope", {}), scope)
-        ]
         referenced_evidence = {
             str(ref)
             for item in [*atoms, *edges]
@@ -1134,16 +1131,10 @@ class StewardshipService:
             if request.max_evidence is not None
             else max(64, effective_limit * 4)
         )
-        evidence = []
-        if request.include_evidence and evidence_limit > 0:
-            evidence = sorted(
-                visible_evidence,
-                key=lambda record: (
-                    str(record.get("evidence_id") or "") not in referenced_evidence,
-                    str(record.get("captured_at") or ""),
-                ),
-                reverse=False,
-            )[:evidence_limit]
+        evidence, visible_evidence_count = self._select_maintenance_evidence(
+            scope=scope, referenced_evidence=referenced_evidence,
+            limit=evidence_limit if request.include_evidence else 0,
+        )
         event_limit = max(0, int(max_events or 0))
         events = (
             self.store.list_events(limit=event_limit)
@@ -1180,7 +1171,7 @@ class StewardshipService:
             "candidate_by_type": dict(sorted(type_counts.items())),
             "internal_edge_count": internal_edges,
             "boundary_edge_count": max(0, len(edges) - internal_edges),
-            "visible_evidence_count": len(visible_evidence),
+            "visible_evidence_count": visible_evidence_count,
             "referenced_evidence_count": len(referenced_evidence),
             "selected_evidence_count": len(evidence),
             "missing_referenced_evidence": sorted(
@@ -1198,6 +1189,32 @@ class StewardshipService:
             graph_version=self.store.graph_version(),
             coverage=coverage,
         )
+
+    def _select_maintenance_evidence(
+        self, *, scope: Mapping[str, Any], referenced_evidence: set[str], limit: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        visible_count = 0
+
+        def visible_metadata():
+            nonlocal visible_count
+            for record in self.store.iter_evidence_metadata():
+                if maintenance_scope_visible(record["scope"], scope):
+                    visible_count += 1
+                    yield record
+
+        with self.store.read_snapshot():
+            if limit <= 0:
+                return [], sum(1 for _ in visible_metadata())
+            selected = nsmallest(limit, visible_metadata(), key=lambda record: (
+                str(record["evidence_id"]) not in referenced_evidence,
+                str(record["captured_at"]),
+            ))
+            evidence = []
+            for record in selected:
+                evidence_record = self.store.get_evidence(record["evidence_id"])
+                if evidence_record is not None:
+                    evidence.append(evidence_record)
+            return evidence, visible_count
 
 
     def _maintenance_atom_profile(self, atom: Mapping[str, Any]) -> str:

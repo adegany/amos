@@ -1543,6 +1543,26 @@ class SQLiteStore:
         ).fetchall()
         return [self._row_dict(row) for row in rows]
 
+    def evidence_ids(self) -> set[str]:
+        """Read just the identifier index for reference checks."""
+        return {
+            str(row["evidence_id"])
+            for row in self.conn.execute(
+                "SELECT evidence_id FROM amos_evidence WHERE evidence_id <> ''"
+            )
+        }
+
+    def iter_evidence_metadata(self) -> Iterator[dict[str, Any]]:
+        """Stream the fields needed to select evidence before loading payloads."""
+        for row in self.conn.execute(
+            "SELECT evidence_id, captured_at, scope FROM amos_evidence ORDER BY captured_at DESC"
+        ):
+            yield {
+                "evidence_id": row["evidence_id"],
+                "captured_at": row["captured_at"],
+                "scope": self._json(row["scope"]),
+            }
+
     def get_evidence(self, evidence_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM amos_evidence WHERE evidence_id = ?",

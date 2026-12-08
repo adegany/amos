@@ -1637,7 +1637,6 @@ class PolicyService:
         top_hubs = sorted(active_degrees.items(), key=lambda item: (-item[1], item[0]))[:10]
         top_five_degree = sum(degree for _ref, degree in top_hubs[:5])
 
-        evidence_records = self.store.list_evidence()
         # Superseded and archived atoms remain valid historical lineage
         # endpoints. Excluding them made healthy references appear unresolved.
         historical_refs = {
@@ -1645,11 +1644,7 @@ class PolicyService:
             for atom in self.store.list_atoms_filtered()
             if str(atom.get("id") or "")
         }
-        evidence_ids = {
-            str(record.get("evidence_id") or "")
-            for record in evidence_records
-            if str(record.get("evidence_id") or "")
-        }
+        evidence_ids = self.store.evidence_ids()
         known_refs = historical_refs | evidence_ids
         reference_contract_counts = {
             "atom_evidence_refs": 0,
@@ -2904,11 +2899,7 @@ class PolicyService:
             for atom in all_atoms
             if str(atom.get("id") or "")
         }
-        evidence_refs = {
-            str(record.get("evidence_id") or "")
-            for record in self.store.list_evidence()
-            if str(record.get("evidence_id") or "")
-        }
+        evidence_refs = self.store.evidence_ids()
         candidate_atoms = [
             atom
             for atom in all_atoms

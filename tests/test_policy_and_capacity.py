@@ -1428,7 +1428,7 @@ def test_service_owned_decay_archives_scoped_superseded_atoms_with_empty_scope(a
     assert amos.store.get_atom(new["id"])["lifecycle_state"] == "active"
 
 
-def test_memory_policy_repairs_legacy_atom_ids_in_evidence_refs(amos):
+def test_memory_policy_repairs_legacy_atom_ids_in_evidence_refs(amos, monkeypatch):
     evidence = amos.capture_event(
         source_type="observation",
         source_ref="reference-contract-source",
@@ -1465,6 +1465,11 @@ def test_memory_policy_repairs_legacy_atom_ids_in_evidence_refs(amos):
             }
         ],
     )["edges"][0]
+
+    def fail_full_scan():
+        pytest.fail("Reference checking must not load every evidence payload")
+
+    monkeypatch.setattr(amos.store, "list_evidence", fail_full_scan)
     health_before = amos.health_memory(run_policy=False)
     assert health_before["quality"]["reference_contract"]["mistyped_atom_refs"] == 2
 

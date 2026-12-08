@@ -799,6 +799,46 @@ def test_maintenance_evidence_window_prioritizes_hot_atoms_over_recent_archives(
     assert len(window.atoms) == 2
 
 
+@pytest.mark.parametrize("include_evidence", [False, True])
+def test_maintenance_evidence_window_loads_only_selected_payloads(amos, monkeypatch, include_evidence):
+    scope = {"tenant": "bounded-evidence"}
+    records = [
+        amos.capture_event(
+            source_type="test", source_ref=f"window-evidence-{index}",
+            scope=record_scope, payload={"index": index},
+        )["evidence"]
+        for index, record_scope in enumerate([scope, scope, {"tenant": "other"}, {**scope, "run_id": "narrow"}])
+    ]
+    amos.commit_atom({
+        "id": "bounded_evidence_anchor",
+        "type": "semantic",
+        "payload": {"summary": "Reference the newest visible evidence."},
+        "scope": scope,
+        "evidence_refs": [records[-1]["evidence_id"]],
+    })
+    loaded = []
+    get_evidence = amos.store.get_evidence
+
+    def load(evidence_id):
+        loaded.append(evidence_id)
+        return get_evidence(evidence_id)
+
+    def fail_full_scan():
+        pytest.fail("The bounded evidence window must not load every payload")
+
+    monkeypatch.setattr(amos.store, "get_evidence", load)
+    monkeypatch.setattr(amos.store, "list_evidence", fail_full_scan)
+    window = amos.stewardship._maintenance_evidence_window(
+        scope=scope, domain="generic", max_atoms=1, max_events=0,
+        max_retrieval_outcomes=0,
+        request=MaintenanceWindowRequest(include_evidence=include_evidence, max_evidence=2),
+    )
+    expected = [records[-1]["evidence_id"], records[0]["evidence_id"]] if include_evidence else []
+    assert loaded == expected
+    assert [record["evidence_id"] for record in window.evidence] == expected
+    assert window.coverage["visible_evidence_count"] == 3
+
+
 def test_processor_specific_workset_is_typed_bounded_and_reports_coverage(amos):
     class TypedProcessor:
         processor_id = "test.typed-workset.v1"
