@@ -416,6 +416,11 @@ scope, and access checks again while loading. An exact revision mismatch is a JS
 active frame and compile a new one. Do not silently append a page from a changed
 graph.
 
+Clients that reselect a stale page can request `bind_page_sources=true`.
+The returned source revision digest binds the unit's member versions, edges
+and semantic scope. Compare it with the new descriptor alongside the original
+unit, focus, scope and relationships before reading at the newer revision.
+
 Packet retrieval and demand-paged reasoning are independent caller-selected
 interfaces. Maintaining a cycle-wide working-memory budget and replacing
 summaries with loaded detail are client-runtime responsibilities. AMOS exposes

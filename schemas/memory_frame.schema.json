@@ -101,6 +101,7 @@
       ],
       "properties": {
         "descriptor_version": { "const": "amos.reasoning.page.v1" },
+        "source_revision_digest": { "type": "string" },
         "frame_id": { "type": "string" },
         "revision": { "$ref": "#/$defs/revision" },
         "semantic_scope": {

@@ -149,6 +149,8 @@ class ReasoningFrameService:
         canonical_depth = self._depth(depth, FRAME_DEPTH_ALIASES)
         self.retrieval._memory_lifecycle_states(memory_mode)
         task_context = self._mapping(task_context, "task_context")
+        if not isinstance(task_context.get("bind_page_sources", False), bool):
+            raise ValidationError("task_context.bind_page_sources must be a boolean")
         request_scope = normalize_scope(scope)
         semantic_scope = self._trusted_semantic_scope(task_context, request_scope)
         visibility_scope = self._visibility_scope(request_scope, semantic_scope)
@@ -591,9 +593,14 @@ class ReasoningFrameService:
                 revision=revision,
                 unit=unit,
                 atoms=closure["page_atoms"],
+                edges=closure["page_edges"],
+                bind_versions=task_context.get("bind_page_sources", False),
                 semantic_scope=semantic_scope,
                 memory_mode=memory_mode,
             )
+            if ("source_revision_digest" in descriptor and set(unit["source_atom_refs"]) == set(descriptor["source_atom_refs"])
+                    and set(unit["relationship_refs"]) == set(descriptor["relationship_refs"])):
+                unit["source_revision_digest"] = descriptor["source_revision_digest"]
             descriptors.append(descriptor)
             unit.pop("_page_atom_refs", None)
             unit.pop("_page_edge_refs", None)
@@ -1186,7 +1193,7 @@ class ReasoningFrameService:
             for part in (
                 need,
                 purpose,
-                self.indexes._search_text_for_value(task_context),
+                self.indexes._search_text_for_value({k:v for k,v in task_context.items() if k != "bind_page_sources"}),
             )
             if part
         ).lower()
@@ -1644,6 +1651,7 @@ class ReasoningFrameService:
         return {
             "atoms": atoms,
             "page_atoms": {**atoms, **continuation_atoms},
+            "page_edges": {**edges, **continuation_edges},
             "edges": edges,
             "scores": scores,
             "inclusion_reasons": reasons,
@@ -1868,6 +1876,8 @@ class ReasoningFrameService:
         revision: Mapping[str, Any],
         unit: Mapping[str, Any],
         atoms: Mapping[str, Mapping[str, Any]],
+        edges: Mapping[str, Mapping[str, Any]],
+        bind_versions: bool,
         semantic_scope: Mapping[str, str],
         memory_mode: str,
     ) -> dict[str, Any]:
@@ -1905,6 +1915,12 @@ class ReasoningFrameService:
             "supported_depths": ["focused", "supporting"],
             "related_pages": [],
         }
+        if bind_versions:
+            core["source_revision_digest"] = digest({
+                "semantic_scope": dict(semantic_scope),
+                "atoms": [(ref, atoms[ref].get("version"), atoms[ref].get("updated_at")) for ref in sorted(page_atom_refs)],
+                "edges": [edges[ref] for ref in sorted(page_edge_refs)],
+            })
         descriptor_digest = digest(core)
         return {
             **core,
@@ -2031,7 +2047,7 @@ class ReasoningFrameService:
         for field in fields:
             if field not in page:
                 raise ValidationError(f"page descriptor missing field: {field}")
-        unknown = sorted(set(page) - set(fields))
+        unknown = sorted(set(page) - set(fields) - {"source_revision_digest"})
         if unknown:
             raise ValidationError(
                 "page descriptor contains unknown field(s): " + ", ".join(unknown)
@@ -2066,6 +2082,8 @@ class ReasoningFrameService:
                 "related_pages",
             )
         }
+        if "source_revision_digest" in page:
+            core["source_revision_digest"] = page["source_revision_digest"]
         expected_digest = digest(core)
         if str(page.get("descriptor_digest")) != expected_digest:
             raise ValidationError("page descriptor digest mismatch")

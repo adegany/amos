@@ -1111,3 +1111,16 @@ def test_reasoning_contract_has_no_fixed_atom_count_and_schemas_parse():
         Path("schemas/memory_frame_request.schema.json").read_text()
     )
     assert "max_items" not in request_schema["properties"]
+
+
+def test_source_revision_binds_content_and_survives_unrelated_changes(amos):
+    amos.commit_atom({'id':'watched','type':'semantic','payload':{'summary':'Current observation','goal_ref':'one'}})
+    def stamp():
+        out=amos.compile_memory_frame(need='watch this atom',purpose='check observed content',run_policy=False,
+            task_context={'bind_page_sources':True},token_or_byte_budget={'tokens':5000})
+        return next(u['source_revision_digest'] for u in out['units'] if 'watched' in u['source_atom_refs'])
+    before=stamp()
+    amos.commit_atom({'id':'unrelated','type':'semantic','payload':{'summary':'Unrelated receipt'}})
+    assert stamp()==before
+    amos.update_atom('watched',payload_patch={'summary':'Corrected observation'})
+    assert stamp()!=before
