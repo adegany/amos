@@ -8,6 +8,8 @@ that the trusted runtime retains and presents again when deeper detail is needed
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from typing import Any, Mapping, Sequence
 
@@ -122,6 +124,9 @@ class ReasoningFrameService:
         policy_runner: Any,
     ) -> None:
         self.store = store
+        self.scoped_counterevidence_percent = int(os.environ.get("AMOS_SCOPED_RETRIEVAL_CANARY_PERCENT", "0"))
+        if not 0 <= self.scoped_counterevidence_percent <= 100:
+            raise ValueError("AMOS_SCOPED_RETRIEVAL_CANARY_PERCENT must be between 0 and 100")
         self.smp = smp
         self.indexes = indexes
         self.graph = graph
@@ -129,6 +134,16 @@ class ReasoningFrameService:
         self._mark_foreground_activity = access._mark_foreground_activity
         self._capacity_pressure_mode = capacity._capacity_pressure_mode
         self.run_memory_policy = policy_runner
+
+    def _canary_counterevidence(self, task_context: Mapping[str, Any], semantic_scope: Mapping[str, str]) -> bool:
+        initiative = semantic_scope.get("initiative_id")
+        if not self.scoped_counterevidence_percent or not initiative or not task_context.get("require_scoped_seeds"):
+            return False
+        if task_context.get("seed_purpose") != "supporting_observations" and not task_context.get("scoped_atom_refs"):
+            return False
+        # The caller uses the same stable bucket for eligibility and operational counts.
+        cohort = hashlib.sha256(initiative.encode("utf-8")).digest()[:8]
+        return int.from_bytes(cohort, "big") % 100 < self.scoped_counterevidence_percent
 
     def compile_memory_frame(
         self,
@@ -545,8 +560,7 @@ class ReasoningFrameService:
             requester=requester,
             target_processor=target_processor,
             memory_mode=memory_mode,
-            prioritize_counterevidence=bool(task_context.get("require_scoped_seeds") and
-                (task_context.get("seed_purpose") == "supporting_observations" or task_context.get("scoped_atom_refs"))),
+            prioritize_counterevidence=self._canary_counterevidence(task_context, semantic_scope),
         )
         units: list[dict[str, Any]] = []
         unit_omissions: list[dict[str, Any]] = []

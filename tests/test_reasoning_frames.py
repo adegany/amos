@@ -1221,6 +1221,7 @@ def test_external_evidence_query_keeps_a_goal_available_as_context(amos):
 
 
 def test_scoped_evidence_prioritizes_visible_counterevidence_before_neighborhood_limit(amos, monkeypatch):
+    monkeypatch.setattr(amos.reasoning, 'scoped_counterevidence_percent', 100)
     scope = {'system':'experiment'}
     amos.commit_atom({'id':'root','type':'semantic','scope':scope,
                       'payload':{'summary':'Original measurement','goal_ref':'goal'}})
@@ -1251,6 +1252,7 @@ def test_scoped_evidence_prioritizes_visible_counterevidence_before_neighborhood
 
 
 def test_scoped_conflict_budget_skips_retired_and_unreadable_links(amos, monkeypatch):
+    monkeypatch.setattr(amos.reasoning, 'scoped_counterevidence_percent', 100)
     scope = {'system':'source-review'}
     for ref, goal in [('root','g'), ('foreign','another-goal'), ('visible','g'), ('old','g')]:
         amos.commit_atom({'id':ref, 'type':'semantic','scope':scope,
@@ -1274,6 +1276,7 @@ def test_scoped_conflict_budget_skips_retired_and_unreadable_links(amos, monkeyp
 
 
 def test_hidden_neighborhood_at_the_fetch_limit_remains_unknown(amos, monkeypatch):
+    monkeypatch.setattr(amos.reasoning, 'scoped_counterevidence_percent', 100)
     scope = {'system':'bounded-review'}
     for ref, goal in [('seed','goal'),('blocked','other'),('late','goal')]:
         amos.commit_atom({'id':ref,'type':'semantic','scope':scope,
@@ -1291,3 +1294,18 @@ def test_hidden_neighborhood_at_the_fetch_limit_remains_unknown(amos, monkeypatc
     assert frame['source_atom_refs']==['seed']
     assert any(row['reason']=='relationship_closure_truncated' for row in frame['unknowns'])
     assert 'blocked' not in json.dumps(frame) and 'private_path_' not in json.dumps(frame)
+
+
+def test_scoped_counterevidence_canary_assignment(amos, monkeypatch):
+    import hashlib
+
+    opt = {'require_scoped_seeds':True,'seed_purpose':'supporting_observations'}
+    monkeypatch.setattr(amos.reasoning,'scoped_counterevidence_percent',10)
+    for n in range(100):
+        identity = 'workflow:'+str(n)
+        bucket = int(hashlib.sha256(identity.encode()).hexdigest()[:16], 16) % 100
+        assert amos.reasoning._canary_counterevidence(opt, {'initiative_id':identity}) == (bucket < 10)
+    assert not amos.reasoning._canary_counterevidence(opt, {'project_id':'123'})
+    assert not amos.reasoning._canary_counterevidence({}, {'initiative_id':'workflow:1'})
+    monkeypatch.setattr(amos.reasoning,'scoped_counterevidence_percent',0)
+    assert not amos.reasoning._canary_counterevidence(opt, {'initiative_id':'workflow:1'})
