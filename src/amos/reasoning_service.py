@@ -1516,6 +1516,23 @@ class ReasoningFrameService:
                     if expansions and expansions[-1].get("atom_ref") == target_ref:
                         expansions[-1]["edge_id"] = edge_id
 
+        endpoint_cache: dict[str, dict[str, Any] | None] = {}
+
+        def visible_endpoint(atom_ref: str) -> dict[str, Any] | None:
+            if atom_ref in atoms:
+                return atoms[atom_ref]
+            if atom_ref not in endpoint_cache:
+                atom = self.store.get_atom(atom_ref)
+                reason = self._atom_omission_reason(atom, scope=scope, semantic_scope=semantic_scope,
+                    requester=requester, target_processor=target_processor, memory_mode=memory_mode)
+                endpoint_cache[atom_ref] = atom if reason is None else None
+            return endpoint_cache[atom_ref]
+
+        def visible_link(edge: Mapping[str, Any]) -> bool:
+            return (self._edge_visible(edge, scope)
+                    and visible_endpoint(str(edge["source_ref"])) is not None
+                    and visible_endpoint(str(edge["target_ref"])) is not None)
+
         def record_continuation(edge: Mapping[str, Any]) -> None:
             edge_id = str(edge.get("edge_id") or "")
             if (
@@ -1532,20 +1549,9 @@ class ReasoningFrameService:
             endpoints.discard("")
             resolved: dict[str, dict[str, Any]] = {}
             for atom_ref in endpoints:
-                atom = atoms.get(atom_ref) or continuation_atoms.get(atom_ref)
+                atom = visible_endpoint(atom_ref)
                 if atom is None:
-                    fetched = self.store.get_atom(atom_ref)
-                    reason = self._atom_omission_reason(
-                        fetched,
-                        scope=scope,
-                        semantic_scope=semantic_scope,
-                        requester=requester,
-                        target_processor=target_processor,
-                        memory_mode=memory_mode,
-                    )
-                    if reason is not None:
-                        return
-                    atom = dict(fetched)
+                    return
                 resolved[atom_ref] = dict(atom)
             for atom_ref, atom in resolved.items():
                 if atom_ref not in atoms:
@@ -1562,12 +1568,13 @@ class ReasoningFrameService:
                 sorted(frontier),
                 relations=sorted(MANDATORY_CONTEXT_RELATIONS),
                 limit=fetch_limit,
-                priority_relations=priority,
+                priority_relations=priority, active_only=bool(priority),
             )
             new_edges = [
                 edge
                 for edge in fetched_edges
                 if str(edge.get("edge_id") or "") not in seen_mandatory_edges
+                and (not priority or visible_link(edge))
             ]
             process_edges = new_edges[:remaining_edges]
             probe_edges = new_edges[
@@ -1593,16 +1600,8 @@ class ReasoningFrameService:
                 for atom_ref in (source, target):
                     if atom_ref in atoms:
                         continue
-                    atom = self.store.get_atom(atom_ref)
-                    reason = self._atom_omission_reason(
-                        atom,
-                        scope=scope,
-                        semantic_scope=semantic_scope,
-                        requester=requester,
-                        target_processor=target_processor,
-                        memory_mode=memory_mode,
-                    )
-                    if reason is not None:
+                    atom = visible_endpoint(atom_ref)
+                    if atom is None:
                         visible_endpoints = False
                         break
                     if len(expansions) >= mandatory_atom_limit:
@@ -1636,7 +1635,7 @@ class ReasoningFrameService:
                         sorted(next_frontier),
                         relations=sorted(MANDATORY_CONTEXT_RELATIONS),
                         limit=continuation_probe_limit,
-                        priority_relations=priority,
+                        priority_relations=priority, active_only=bool(priority),
                     )
                     for edge in final_probe:
                         edge_id = str(edge.get("edge_id") or "")

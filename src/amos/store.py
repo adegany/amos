@@ -2530,6 +2530,7 @@ class SQLiteStore:
         relations: list[str] | None = None,
         limit: int | None = None,
         priority_relations: Sequence[str] = (),
+        active_only: bool = False,
     ) -> list[dict[str, Any]]:
         refs = sorted({str(ref) for ref in refs if str(ref)})
         if not refs:
@@ -2553,6 +2554,10 @@ class SQLiteStore:
                 + ")"
             )
             params.extend(normalized_relations)
+        if active_only:
+            # Scoped closure only traverses active links. Retired relationships
+            # must not displace a current correction from a bounded SQL result.
+            query += " AND lifecycle_state = 'active'"
         if priority_relations:
             priority = ",".join("?" for _ in priority_relations)
             query += f" ORDER BY CASE WHEN relation IN ({priority}) THEN 0 ELSE 1 END, edge_id ASC"

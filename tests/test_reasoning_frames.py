@@ -1248,3 +1248,46 @@ def test_scoped_evidence_prioritizes_visible_counterevidence_before_neighborhood
     assert 'foreign' not in json.dumps(frame)
     assert any(u['conflict_refs'] for u in frame['units'])
     assert any(v['reason']=='relationship_closure_truncated' for v in frame['unknowns'])
+
+
+def test_scoped_conflict_budget_skips_retired_and_unreadable_links(amos, monkeypatch):
+    scope = {'system':'source-review'}
+    for ref, goal in [('root','g'), ('foreign','another-goal'), ('visible','g'), ('old','g')]:
+        amos.commit_atom({'id':ref, 'type':'semantic','scope':scope,
+                          'payload':{'summary':'A measurement or correction','goal_ref':goal}})
+    with amos.store.transaction() as conn:
+        for i in range(8):
+            edge = amos.graph._edge('root','old','rel:contradicts',scope)
+            amos.store.insert_edge(conn,{**edge,'edge_id':f'a_retired_{i}', 'lifecycle_state':'superseded'})
+        for eid,ref in [('b_denied','foreign'),('c_live','visible')]:
+            edge = amos.graph._edge('root',ref,'rel:corrected_by',scope)
+            amos.store.insert_edge(conn,{**edge,'edge_id':eid})
+    budget = amos.reasoning._reasoning_work_budget
+    monkeypatch.setattr(amos.reasoning,'_reasoning_work_budget',lambda n:{**budget(n),
+        'mandatory_edges':1,'mandatory_atom_expansions':1,'continuation_edges':1})
+    frame = amos.compile_memory_frame(need='Check the measurement', purpose='review',scope=scope,
+        task_context={'require_scoped_seeds':True,'initiative_id':'g','scoped_atom_refs':['root']},
+        token_or_byte_budget={'tokens':3200},run_policy=False)
+    assert {'root','visible'} <= set(frame['source_atom_refs'])
+    assert 'b_denied' not in json.dumps(frame) and 'foreign' not in json.dumps(frame)
+    assert 'a_retired_' not in json.dumps(frame)
+
+
+def test_hidden_neighborhood_at_the_fetch_limit_remains_unknown(amos, monkeypatch):
+    scope = {'system':'bounded-review'}
+    for ref, goal in [('seed','goal'),('blocked','other'),('late','goal')]:
+        amos.commit_atom({'id':ref,'type':'semantic','scope':scope,
+                          'payload':{'summary':'Scoped observation','goal_ref':goal}})
+    with amos.store.transaction() as conn:
+        for i, ref in enumerate(['blocked'] * 6 + ['late']):
+            edge = amos.graph._edge('seed',ref,'rel:corrected_by',scope)
+            amos.store.insert_edge(conn,{**edge,'edge_id':f'private_path_{i}'})
+    budget = amos.reasoning._reasoning_work_budget
+    monkeypatch.setattr(amos.reasoning,'_reasoning_work_budget',lambda n:{**budget(n),
+        'mandatory_edges':1,'mandatory_atom_expansions':1,'continuation_edges':1})
+    frame = amos.compile_memory_frame(need='Inspect the bound change',purpose='review',scope=scope,
+        task_context={'require_scoped_seeds':True,'initiative_id':'goal','scoped_atom_refs':['seed']},
+        token_or_byte_budget={'tokens':3200},run_policy=False)
+    assert frame['source_atom_refs']==['seed']
+    assert any(row['reason']=='relationship_closure_truncated' for row in frame['unknowns'])
+    assert 'blocked' not in json.dumps(frame) and 'private_path_' not in json.dumps(frame)

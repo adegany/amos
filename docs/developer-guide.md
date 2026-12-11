@@ -424,7 +424,10 @@ truncated candidate searches appear in `unknowns`. Authorized related
 counterevidence can accompany a scoped seed. Scoped evidence requests and
 exact lookups visit contradiction, correction and supersession links before
 other mandatory relationships within the graph work limit. A truncated
-neighborhood still appears in `unknowns`. When seeking external evidence,
+neighborhood still appears in `unknowns`. Scoped traversal reserves its resident
+slots for active links whose endpoints pass the existing access and scope checks.
+See the [independent scoped retrieval review](scoped-counterevidence-review-20261211.md).
+When seeking external evidence,
 `seed_purpose="supporting_observations"` leaves a lone goal available as a
 page and reports `initiative_context_only`. The consumer can read the mandate
 without treating it as an observation.
