@@ -26,7 +26,7 @@ The revised scoped lookup excludes inactive edges before the SQL limit and check
 
 The probes used two concurrent readers on separate read-only connections to the deployment database. Each build ran two rounds in previous, revised, revised, previous order. Read-side learning and policy writes were disabled. These are local sample timings under shared host load.
 
-The inventory contained 186,233 relationships. The active counterevidence relation population consisted of 3,509 `rel:supersedes` links. All connected goal versions. Operational recall excluded the archived counterpart in every case checked. There were zero active `rel:contradicts` and `rel:corrected_by` links in this inventory. The controlled graph therefore supplies the positive test. Real historical access, exact membership and missing-source behavior have independent coverage.
+The inventory contained 186,233 relationships. The active counterevidence relation population consisted of 3,509 `rel:supersedes` links. All connected goal versions. None of the linked pairs was eligible for operational recall. A later read-only transaction found 3,505 active supersession links in the changing store. Every target carried the lifecycle state `superseded`. There were zero active `rel:contradicts` and `rel:corrected_by` links in this inventory. The controlled graph therefore supplies the positive test. Real historical access, exact membership and missing-source behavior have independent coverage.
 
 ## Follow-up
 
