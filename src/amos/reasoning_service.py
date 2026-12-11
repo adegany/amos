@@ -545,6 +545,8 @@ class ReasoningFrameService:
             requester=requester,
             target_processor=target_processor,
             memory_mode=memory_mode,
+            prioritize_counterevidence=bool(task_context.get("require_scoped_seeds") and
+                (task_context.get("seed_purpose") == "supporting_observations" or task_context.get("scoped_atom_refs"))),
         )
         units: list[dict[str, Any]] = []
         unit_omissions: list[dict[str, Any]] = []
@@ -1428,6 +1430,7 @@ class ReasoningFrameService:
         requester: str,
         target_processor: str,
         memory_mode: str,
+        prioritize_counterevidence: bool,
     ) -> dict[str, Any]:
         atoms = {str(atom["id"]): dict(atom) for atom in seeds}
         scores = {
@@ -1448,6 +1451,9 @@ class ReasoningFrameService:
         supporting_edge_limit = int(work_budget["supporting_edges"])
         continuation_probe_limit = int(work_budget["continuation_edges"])
         mandatory_edges_examined = 0
+        # Choose the traversal order in SQLite before the bounded neighborhood is
+        # materialized. Endpoints and edges still pass their ordinary visibility checks.
+        priority = ("rel:contradicts", "rel:corrected_by", "rel:supersedes") if prioritize_counterevidence else ()
         supporting_edges_examined = 0
         supporting_atoms_added = 0
         seen_mandatory_edges: set[str] = set()
@@ -1556,6 +1562,7 @@ class ReasoningFrameService:
                 sorted(frontier),
                 relations=sorted(MANDATORY_CONTEXT_RELATIONS),
                 limit=fetch_limit,
+                priority_relations=priority,
             )
             new_edges = [
                 edge
@@ -1629,6 +1636,7 @@ class ReasoningFrameService:
                         sorted(next_frontier),
                         relations=sorted(MANDATORY_CONTEXT_RELATIONS),
                         limit=continuation_probe_limit,
+                        priority_relations=priority,
                     )
                     for edge in final_probe:
                         edge_id = str(edge.get("edge_id") or "")

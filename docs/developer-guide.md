@@ -421,7 +421,10 @@ and a trusted project, conversation, or `initiative_id`. For initiatives, bind
 the identifier to the adopted goal series. Exact `scoped_atom_refs` are
 checked for membership, lifecycle and read access. Missing references and
 truncated candidate searches appear in `unknowns`. Authorized related
-counterevidence can accompany a scoped seed. When seeking external evidence,
+counterevidence can accompany a scoped seed. Scoped evidence requests and
+exact lookups visit contradiction, correction and supersession links before
+other mandatory relationships within the graph work limit. A truncated
+neighborhood still appears in `unknowns`. When seeking external evidence,
 `seed_purpose="supporting_observations"` leaves a lone goal available as a
 page and reports `initiative_context_only`. The consumer can read the mandate
 without treating it as an observation.

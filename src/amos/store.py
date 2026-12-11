@@ -2529,6 +2529,7 @@ class SQLiteStore:
         *,
         relations: list[str] | None = None,
         limit: int | None = None,
+        priority_relations: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         refs = sorted({str(ref) for ref in refs if str(ref)})
         if not refs:
@@ -2552,7 +2553,12 @@ class SQLiteStore:
                 + ")"
             )
             params.extend(normalized_relations)
-        query += " ORDER BY edge_id ASC"
+        if priority_relations:
+            priority = ",".join("?" for _ in priority_relations)
+            query += f" ORDER BY CASE WHEN relation IN ({priority}) THEN 0 ELSE 1 END, edge_id ASC"
+            params.extend(priority_relations)
+        else:
+            query += " ORDER BY edge_id ASC"
         if limit is not None:
             query += " LIMIT ?"
             params.append(max(0, int(limit)))

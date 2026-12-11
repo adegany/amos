@@ -1218,3 +1218,33 @@ def test_external_evidence_query_keeps_a_goal_available_as_context(amos):
     _insert_relation(amos,'scope_goal','scope_counter','rel:contradicts')
     current=amos.compile_memory_frame(task_context=ctx,**common)
     assert {'scope_goal','scope_counter'} <= set(current['source_atom_refs'])
+
+
+def test_scoped_evidence_prioritizes_visible_counterevidence_before_neighborhood_limit(amos, monkeypatch):
+    scope = {'system':'experiment'}
+    amos.commit_atom({'id':'root','type':'semantic','scope':scope,
+                      'payload':{'summary':'Original measurement','goal_ref':'goal'}})
+    for i in range(12):
+        amos.commit_atom({'id':f'extra_{i}','type':'semantic','scope':scope,'payload':{'summary':'Additional context'}})
+    for ref in ('correction','contrary','foreign'):
+        amos.commit_atom({'id':ref,'type':'semantic','scope':scope,'payload':{
+            'summary':'Qualified observed result','goal_ref':'different' if ref=='foreign' else 'goal'}})
+    with amos.store.transaction() as conn:
+        for i in range(12):
+            edge = amos.graph._edge('root',f'extra_{i}','rel:depends_on',scope)
+            amos.store.insert_edge(conn,{**edge,'edge_id':f'edge_a{i:02d}'})
+        for ref,rel in [('correction','rel:corrected_by'),('contrary','rel:contradicts'),('foreign','rel:contradicts')]:
+            edge=amos.graph._edge('root',ref,rel,scope)
+            amos.store.insert_edge(conn,{**edge,'edge_id':'edge_z_'+ref})
+    ordinary=amos.store.list_edges_for_refs(['root'], limit=3)
+    assert all(e['relation']=='rel:depends_on' for e in ordinary)
+    budget=amos.reasoning._reasoning_work_budget
+    monkeypatch.setattr(amos.reasoning,'_reasoning_work_budget',lambda n:{
+        **budget(n),'mandatory_atom_expansions':2,'mandatory_edges':3,'continuation_edges':1})
+    frame=amos.compile_memory_frame(need='Inspect the bound measurement',purpose='verify the conclusion',scope=scope,
+        task_context={'initiative_id':'goal','require_scoped_seeds':True,'scoped_atom_refs':['root']},
+        token_or_byte_budget={'tokens':6000},run_policy=False)
+    assert {'root','correction','contrary'} <= set(frame['source_atom_refs'])
+    assert 'foreign' not in json.dumps(frame)
+    assert any(u['conflict_refs'] for u in frame['units'])
+    assert any(v['reason']=='relationship_closure_truncated' for v in frame['unknowns'])
