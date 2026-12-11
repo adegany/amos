@@ -108,6 +108,8 @@
           "type": "object",
           "properties": {
             "human_id": { "type": "string", "minLength": 1 },
+            "project_ref": { "type": "string", "minLength": 1 },
+            "initiative_id": { "type": "string", "minLength": 1 },
             "project_id": { "type": "string", "minLength": 1 },
             "project_thread_id": { "type": "string", "minLength": 1 }
           },

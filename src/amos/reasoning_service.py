@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from ._service_support import access_visible, scope_visible
 from .errors import StaleFrameError, ValidationError
+from .request_context import check_deadline
 from .schemas import (
     SCHEMA_VERSION,
     canonical_json,
@@ -95,6 +96,8 @@ TASK_CONTEXT_SEMANTIC_FIELDS = {
 ATOM_SEMANTIC_FIELDS = {
     "human_id": ("human_id", "human", "user_id"),
     "project_id": ("project_id", "project"),
+    "project_ref": ("project_ref",),
+    "initiative_id": ("initiative_id", "initiative_ref", "goal_ref"),
     "project_thread_id": (
         "project_thread_id",
         "conversation_id",
@@ -151,8 +154,30 @@ class ReasoningFrameService:
         task_context = self._mapping(task_context, "task_context")
         if not isinstance(task_context.get("bind_page_sources", False), bool):
             raise ValidationError("task_context.bind_page_sources must be a boolean")
+        require_scoped_seeds = task_context.get("require_scoped_seeds", False)
+        if not isinstance(require_scoped_seeds, bool):
+            raise ValidationError("task_context.require_scoped_seeds must be a boolean")
         request_scope = normalize_scope(scope)
         semantic_scope = self._trusted_semantic_scope(task_context, request_scope)
+        if require_scoped_seeds and not any(
+            semantic_scope.get(key) not in (None, "", "global")
+            for key in ("project_id", "project_thread_id", "initiative_id")
+        ):
+            raise ValidationError("scoped seeds require a trusted project, conversation or initiative")
+        if require_scoped_seeds and "global" in semantic_scope.values():
+            raise ValidationError("global is not a scoped seed identity")
+        if "seed_purpose" in task_context and (
+            task_context["seed_purpose"] != "supporting_observations" or not require_scoped_seeds
+            or not semantic_scope.get("initiative_id")
+        ):
+            raise ValidationError("supporting_observations requires a scoped initiative")
+        if "scoped_atom_refs" in task_context:
+            refs = task_context["scoped_atom_refs"]
+            if (not require_scoped_seeds or not isinstance(refs, list) or not 1 <= len(refs) <= 16
+                    or not all(isinstance(ref, str) and 0 < len(ref.strip()) <= 512 for ref in refs)):
+                raise ValidationError("scoped_atom_refs requires a scoped request and 1 to 16 atom identifiers")
+        if require_scoped_seeds and "project_id" in semantic_scope:
+            semantic_scope["project_ref"] = semantic_scope["project_id"]
         visibility_scope = self._visibility_scope(request_scope, semantic_scope)
         budget = self._budget(
             token_or_byte_budget,
@@ -510,6 +535,8 @@ class ReasoningFrameService:
             target_processor=target_processor,
             memory_mode=memory_mode,
         )
+        if task_context.get("require_scoped_seeds"):
+            check_deadline("frame_scoped_graph_closure")
         closure = self._coherent_closure(
             seeds=seeds,
             scope=visibility_scope,
@@ -521,6 +548,9 @@ class ReasoningFrameService:
         )
         units: list[dict[str, Any]] = []
         unit_omissions: list[dict[str, Any]] = []
+        deferred_units = set()
+        weak = {a["id"] for a in seeds if a.get("_defer_scoped_match")}
+        strong = {a["id"] for a in seeds} - weak
         for component in closure["components"]:
             component_edges = {
                 edge_id: closure["edges"][edge_id]
@@ -536,11 +566,15 @@ class ReasoningFrameService:
                 requester=requester,
                 target_processor=target_processor,
             )
+            if (weak.intersection(component["atom_refs"]) and set(component["atom_refs"]) <= weak
+                    and not strong.intersection(component["page_atom_refs"])):
+                deferred_units.add(unit["unit_id"])
             unit["_page_atom_refs"] = component["page_atom_refs"]
             unit["_page_edge_refs"] = component["page_edge_refs"]
             units.append(unit)
             unit_omissions.extend(omissions)
-        units.sort(key=lambda unit: (-float(unit["relevance_score"]), unit["unit_id"]))
+        units.sort(key=lambda unit: (unit["unit_id"] in deferred_units, -float(unit["relevance_score"]), unit["unit_id"]))
+        discovery["deferred_scoped_units"] = len(deferred_units)
 
         request = {
             "need": need,
@@ -595,6 +629,7 @@ class ReasoningFrameService:
                 atoms=closure["page_atoms"],
                 edges=closure["page_edges"],
                 bind_versions=task_context.get("bind_page_sources", False),
+                deferred=unit["unit_id"] in deferred_units,
                 semantic_scope=semantic_scope,
                 memory_mode=memory_mode,
             )
@@ -645,6 +680,13 @@ class ReasoningFrameService:
                 "token_or_byte_budget is too small for the reasoning frame envelope"
             )
         for index, (unit, descriptor) in enumerate(zip(units, descriptors)):
+            if unit["unit_id"] in deferred_units:
+                page_index.append(descriptor)
+                if not self._fits_budget(self._finalize_token_estimate(build_frame()),
+                                         byte_budget=byte_budget, item_budget=item_budget):
+                    page_index.pop()
+                    omitted_descriptor_count += 1
+                continue
             # Leave room for the next independently coherent descriptor when
             # the budget permits it.  This is a one-item look-ahead, not an
             # atom/page quota: the loop still admits as many resident units and
@@ -900,6 +942,15 @@ class ReasoningFrameService:
                     "detail": "The budget-derived candidate allowance was reached.",
                 }
             )
+        if discovery.get("deferred_scoped_units"):
+            unknowns.append({"reason": "initiative_context_only", "unit_count": discovery["deferred_scoped_units"]})
+        if discovery.get("scoped_ranking_truncated"):
+            unknowns.append({"reason": "scoped_ranking_truncated"})
+        if discovery.get("exact_refs_incomplete"):
+            unknowns.append({"reason": "requested_scoped_source_unavailable"})
+        elif (discovery.get("scoped_seed_search") and not discovery["ranked_seed_count"]
+              and not discovery["candidate_generation_truncated"] and not discovery.get("scoped_ranking_truncated")):
+            unknowns.append({"reason": "no_scoped_seed_match"})
         if omitted_unit_count:
             unknowns.append(
                 {
@@ -989,7 +1040,7 @@ class ReasoningFrameService:
             "omissions": detailed_omissions,
             "truncated": bool(
                 closure["truncated"]
-                or discovery["candidate_generation_truncated"]
+                or discovery["candidate_generation_truncated"] or discovery.get("scoped_ranking_truncated")
                 or omitted_unit_count
                 or omitted_descriptor_count
                 or any(unit.get("truncated") for unit in selected_units)
@@ -1131,6 +1182,7 @@ class ReasoningFrameService:
 
         return {
             "candidate_atoms": max(32, byte_budget // 32),
+            "scoped_ranking_atoms": max(8, byte_budget // 640),
             "ranking_edges": max(32, byte_budget // 32),
             "mandatory_atom_expansions": max(8, byte_budget // 256),
             "mandatory_edges": max(16, byte_budget // 128),
@@ -1154,11 +1206,38 @@ class ReasoningFrameService:
         memory_mode: str,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         candidate_scan_limit = int(work_budget["candidate_atoms"])
+        scope_anchors = None
+        if task_context.get("require_scoped_seeds"):
+            fields = ("initiative_id",) if "initiative_id" in semantic_scope else ("project_id", "project_thread_id", "project_ref")
+            scope_anchors = {
+                alias: semantic_scope[field]
+                for field in fields
+                if field in semantic_scope
+                for alias in ATOM_SEMANTIC_FIELDS[field]
+            }
+        exact_refs = task_context.get("scoped_atom_refs") if scope_anchors else None
+        if scope_anchors:
+            check_deadline("frame_scoped_lookup")
+        pinned = []
+        head = task_context.get("canonical_head")
+        if (scope_anchors and not exact_refs and isinstance(head, Mapping)
+                and head.get("status") == "found" and head.get("series_kind") == "goal_work"
+                and semantic_scope.get("initiative_id") == head.get("series_id")
+                and isinstance(head.get("head_ref"), str) and semantic_scope.get("initiative_id")):
+            # A pinned head may precede the recent window. It must still match the
+            # initiative, pass access checks, and rank for the actual question.
+            pinned = self.store.list_atoms_filtered(
+                atom_ids=[head["head_ref"]], scope_anchors={"goal_ref": head["series_id"]},
+                lifecycle_states=self.retrieval._memory_lifecycle_states(memory_mode))
         scanned_atoms = self.store.list_atoms_filtered(
             lifecycle_states=self.retrieval._memory_lifecycle_states(memory_mode),
             limit=candidate_scan_limit + 1,
             prioritize_hot=True,
+            scope_anchors=scope_anchors,
+            atom_ids=exact_refs,
         )
+        if pinned:
+            scanned_atoms = pinned + [atom for atom in scanned_atoms if atom["id"] != head["head_ref"]]
         candidate_generation_truncated = len(scanned_atoms) > candidate_scan_limit
         all_atoms = scanned_atoms[:candidate_scan_limit]
         eligible = []
@@ -1187,21 +1266,44 @@ class ReasoningFrameService:
                 "runtime_state",
             }
             eligible = [atom for atom in eligible if atom.get("type") in orientation_types]
+        eligible_count = len(eligible)
+        if scope_anchors and (exact_refs or not eligible):
+            # An explicit source read uses primary keys and normal visibility. Never
+            # substitute a semantic neighbor for a hidden, stale or missing reference.
+            ranked = [{**atom, "_frame_relevance": 1.0, "_score_components": {"exact_source": 1.0},
+                       "_association_trace": []} for atom in eligible] if exact_refs else []
+            return ranked, {
+                "scoped_seed_search": True, "exact_refs_incomplete": bool(exact_refs and
+                    set(exact_refs) != {atom["id"] for atom in eligible}),
+                "eligible_atom_count": eligible_count, "ranked_seed_count": len(ranked),
+                "lexical_candidate_count": 0, "latent_candidate_count": 0,
+                "candidate_union_count": len(ranked), "candidate_generation_truncated": candidate_generation_truncated,
+                "candidate_scan_limit": candidate_scan_limit, "candidate_rows_scanned": len(scanned_atoms),
+                "ranking_edge_scan_limit": int(work_budget["ranking_edges"]), "filtered_counts": hidden_counts,
+            }
         eligible_ids = {str(atom["id"]) for atom in eligible}
         query_text = " ".join(
             part
             for part in (
                 need,
                 purpose,
-                self.indexes._search_text_for_value({k:v for k,v in task_context.items() if k != "bind_page_sources"}),
+                self.indexes._search_text_for_value({
+                    key: value for key, value in task_context.items()
+                    if key not in {"require_scoped_seeds", "bind_page_sources"}
+                }),
             )
             if part
         ).lower()
-        cues = [need, purpose]
+        if scope_anchors:
+            # Runtime identity and a boilerplate purpose are not evidence of topical relevance.
+            query_text = need.lower()
+        cues = [need] if scope_anchors else [need, purpose]
         cue_tokens = {
             token for token in re.findall(r"[a-z0-9_]+", query_text) if token
         }
         attention_policy = self.retrieval._attention_policy(task_context)
+        if scope_anchors:
+            check_deadline("frame_scoped_vector_readiness")
         self.indexes._sync_smp_vector_model(graph_version=self.store.graph_version())
         semantic_cues = tuple(str(cue).strip() for cue in cues if str(cue).strip())
         cue_token_sets = self.retrieval._cue_token_sets(semantic_cues)
@@ -1213,6 +1315,18 @@ class ReasoningFrameService:
             limit=candidate_scan_limit,
             neighbor_edge_limit=int(work_budget["ranking_edges"]),
         )
+        ranking_limit = int(work_budget["scoped_ranking_atoms"])
+        scoped_ranking_truncated = bool(scope_anchors and len(eligible) > ranking_limit)
+        if scoped_ranking_truncated:
+            # Bound the expensive per-atom vector and graph evaluations. Reserve half
+            # the pool for the most recent candidates regardless of word overlap.
+            by_id = {atom["id"]: atom for atom in eligible}
+            lexical = list(indexed_ids or [])[:ranking_limit // 2]
+            recent = [atom["id"] for atom in eligible if atom["id"] not in lexical]
+            shortlist = [*lexical, *recent][:ranking_limit]
+            eligible = [by_id[ref] for ref in shortlist]
+            eligible_ids = set(shortlist)
+            indexed_ids = [ref for ref in (indexed_ids or []) if ref in eligible_ids]
         latent_limit = max(1, len(eligible))
         latent_ids = self.retrieval._latent_retrieval_candidates(
             eligible,
@@ -1273,6 +1387,10 @@ class ReasoningFrameService:
             ranked.append(
                 {
                     **atom,
+                    # Canonical work describes the adopted goal. It is context for a
+                    # source gap and cannot corroborate an external observation.
+                    "_defer_scoped_match": (task_context.get("seed_purpose") == "supporting_observations"
+                                            and atom["type"] == "goal"),
                     "_frame_relevance": score,
                     "_score_components": components,
                     "_association_trace": traces.get(str(atom["id"]), []),
@@ -1286,7 +1404,9 @@ class ReasoningFrameService:
             )
         )
         return ranked, {
-            "eligible_atom_count": len(eligible),
+            **({"scoped_seed_search": True} if scope_anchors else {}),
+            "eligible_atom_count": eligible_count,
+            "scoped_ranking_truncated": scoped_ranking_truncated,
             "ranked_seed_count": len(ranked),
             "lexical_candidate_count": len(indexed_ids or []),
             "latent_candidate_count": len(latent_ids),
@@ -1314,7 +1434,8 @@ class ReasoningFrameService:
             str(atom["id"]): float(atom.get("_frame_relevance", 0.0))
             for atom in seeds
         }
-        reasons = {str(atom["id"]): ["semantic_seed"] for atom in seeds}
+        reasons = {str(atom["id"]): ["exact_scoped_source" if atom.get("_score_components", {}).get("exact_source")
+                                     else "semantic_seed"] for atom in seeds}
         edges: dict[str, dict[str, Any]] = {}
         expansions: list[dict[str, Any]] = []
         continuation_atoms: dict[str, dict[str, Any]] = {}
@@ -1878,6 +1999,7 @@ class ReasoningFrameService:
         atoms: Mapping[str, Mapping[str, Any]],
         edges: Mapping[str, Mapping[str, Any]],
         bind_versions: bool,
+        deferred: bool,
         semantic_scope: Mapping[str, str],
         memory_mode: str,
     ) -> dict[str, Any]:
@@ -1891,6 +2013,10 @@ class ReasoningFrameService:
             page_edge_refs=page_edge_refs,
             atoms=atoms,
         )
+        if deferred:
+            descriptor_text = {"title": "Adopted initiative context",
+                               "summary": "The goal records the mandate and stopping conditions.",
+                               "relevance": "Inspect the goal to check what the initiative adopted."}
         times = [self._atom_time(atoms[ref]) for ref in page_atom_refs if ref in atoms]
         times = [value for value in times if value]
         core = {
@@ -2564,7 +2690,10 @@ class ReasoningFrameService:
         request_scope: Mapping[str, Any],
     ) -> dict[str, str]:
         semantic_scope: dict[str, str] = {}
-        for canonical, context_fields in TASK_CONTEXT_SEMANTIC_FIELDS.items():
+        fields = TASK_CONTEXT_SEMANTIC_FIELDS
+        if task_context.get("require_scoped_seeds") is True:
+            fields = {**fields, "initiative_id": ("initiative_id",)}
+        for canonical, context_fields in fields.items():
             values = []
             for field in context_fields:
                 if field not in task_context:
@@ -2604,7 +2733,7 @@ class ReasoningFrameService:
         raw = descriptor.get("semantic_scope")
         if not isinstance(raw, Mapping):
             raise ValidationError("page descriptor semantic_scope must be an object")
-        unknown = sorted(set(raw) - set(TASK_CONTEXT_SEMANTIC_FIELDS))
+        unknown = sorted(set(raw) - set(ATOM_SEMANTIC_FIELDS))
         if unknown:
             raise ValidationError(
                 "page descriptor semantic_scope contains unknown field(s): "
@@ -2617,6 +2746,8 @@ class ReasoningFrameService:
                     f"page descriptor semantic_scope.{field} must be a non-empty string"
                 )
             semantic_scope[str(field)] = value.strip()
+        if "project_ref" in semantic_scope and semantic_scope["project_ref"] != semantic_scope.get("project_id"):
+            raise ValidationError("page descriptor project reference conflicts with its project")
         return semantic_scope
 
     def _visibility_scope(
@@ -2650,6 +2781,10 @@ class ReasoningFrameService:
             for container in (atom_scope, payload):
                 for field in fields:
                     if field not in container or container[field] is None:
+                        continue
+                    # The pilot binds legacy project_ref tags separately so
+                    # pre-pilot frames and page descriptors retain visibility.
+                    if canonical in {"project_ref", "initiative_id"} and expected is None:
                         continue
                     raw = container[field]
                     if raw == "global":

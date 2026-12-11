@@ -1957,6 +1957,7 @@ class SQLiteStore:
         included_health: list[str] | None = None,
         atom_ids: list[str] | None = None,
         payload_filter: Mapping[str, Sequence[str]] | None = None,
+        scope_anchors: Mapping[str, str] | None = None,
         limit: int | None = None,
         prioritize_hot: bool = False,
     ) -> list[dict[str, Any]]:
@@ -1992,6 +1993,17 @@ class SQLiteStore:
             params,
             payload_filter=payload_filter,
         )
+        if scope_anchors:
+            anchors = []
+            for field, identity in scope_anchors.items():
+                for column in ("scope", "payload"):
+                    anchors.append(
+                        f"(json_type({column}, ?) IN ('text', 'integer') "
+                        f"AND trim(CAST(json_extract({column}, ?) AS TEXT)) = ?)"
+                    )
+                    path = f"$.{field}"
+                    params.extend((path, path, identity))
+            clauses.append("(" + " OR ".join(anchors) + ")")
         query = "SELECT * FROM amos_atoms"
         if clauses:
             query += " WHERE " + " AND ".join(clauses)

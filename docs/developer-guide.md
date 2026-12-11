@@ -416,6 +416,16 @@ scope, and access checks again while loading. An exact revision mismatch is a JS
 active frame and compile a new one. Do not silently append a page from a changed
 graph.
 
+Clients can opt into scoped discovery with `task_context.require_scoped_seeds`
+and a trusted project, conversation, or `initiative_id`. For initiatives, bind
+the identifier to the adopted goal series. Exact `scoped_atom_refs` are
+checked for membership, lifecycle and read access. Missing references and
+truncated candidate searches appear in `unknowns`. Authorized related
+counterevidence can accompany a scoped seed. When seeking external evidence,
+`seed_purpose="supporting_observations"` leaves a lone goal available as a
+page and reports `initiative_context_only`. The consumer can read the mandate
+without treating it as an observation.
+
 Clients that reselect a stale page can request `bind_page_sources=true`.
 The returned source revision digest binds the unit's member versions, edges
 and semantic scope. Compare it with the new descriptor alongside the original

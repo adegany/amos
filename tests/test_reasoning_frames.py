@@ -746,6 +746,58 @@ def test_semantic_scope_is_digest_bound_and_revalidated_on_page_load(amos):
         )
 
 
+def test_scoped_seeds_use_legacy_project_tags_and_keep_linked_context(amos):
+    scoped = {"system": "cogito"}
+    for atom in [
+        {"id": "bound_result", "type": "semantic", "scope": scoped,
+         "payload": {"summary": "Verified sample partition", "project_ref": "project:one"}},
+        {"id": "bound_counterexample", "type": "semantic", "scope": scoped,
+         "payload": {"summary": "Case C disproves the proposed partition."}},
+        {"id": "unrelated_global", "type": "semantic", "scope": scoped,
+         "payload": {"summary": "Verified sample partition"}},
+        {"id": "wrong_project", "type": "semantic", "scope": scoped,
+         "payload": {"summary": "Verified sample partition", "project_ref": "project:two"}},
+    ]:
+        amos.commit_atom(atom)
+    _insert_relation(amos, "bound_counterexample", "bound_result", "rel:contradicts", scoped)
+    frame = amos.compile_memory_frame(
+        need="sample partition", purpose="review the comparison", scope=scoped,
+        task_context={"project_id": "project:one", "require_scoped_seeds": True},
+        token_or_byte_budget={"tokens": 6000}, run_policy=False,
+    )
+    assert {ref for unit in frame["units"] for ref in unit["source_atom_refs"]} == {
+        "bound_result", "bound_counterexample",
+    }
+    empty = amos.compile_memory_frame(
+        need="sample partition", purpose="review the comparison", scope=scoped,
+        task_context={"project_id": "project:three", "require_scoped_seeds": True},
+        run_policy=False,
+    )
+    assert not empty["units"]
+    assert {"reason": "no_scoped_seed_match"} in empty["unknowns"]
+
+
+def test_scoped_seed_candidates_get_budget_before_other_projects(amos):
+    def put(ref, project):
+        amos.commit_atom({
+            "id": ref, "type": "semantic",
+            "payload": {"summary": "Verified sample partition", "project_id": project},
+        })
+
+    put("older_result", "one")
+    for index in range(100):
+        put(f"other_result_{index}", "two")
+    settings = dict(need="sample partition", purpose="review the result",
+                    token_or_byte_budget={"bytes": 3000}, run_policy=False)
+    baseline = amos.compile_memory_frame(task_context={"project_id": "one"}, **settings)
+    pilot = amos.compile_memory_frame(
+        task_context={"project_id": "one", "require_scoped_seeds": True}, **settings,
+    )
+    assert not baseline["units"] and not baseline["page_index"]
+    assert any("older_result" in item["source_atom_refs"]
+               for item in [*pilot["units"], *pilot["page_index"]])
+
+
 def test_task_context_semantic_identifiers_are_strict(amos):
     with pytest.raises(ValidationError, match="task_context.human_id"):
         amos.compile_memory_frame(
@@ -1113,14 +1165,56 @@ def test_reasoning_contract_has_no_fixed_atom_count_and_schemas_parse():
     assert "max_items" not in request_schema["properties"]
 
 
+def test_exact_initiative_source_is_scoped_and_includes_visible_counterevidence(amos):
+    query = {'need':'inspect the selected observation','purpose':'check the adopted initiative',
+             'scope':{'system':'cogito'},'run_policy':False,'token_or_byte_budget':{'tokens':6000}}
+    for ref, body in (
+        ('bound', {'summary':'Measured temperature','goal_ref':'goal-one'}),
+        ('counter', {'summary':'Second instrument contradicted the measurement'}),
+        ('other', {'summary':'Same words','goal_ref':'goal-two'}),
+    ):
+        amos.commit_atom({'id':ref,'type':'semantic','scope':query['scope'],'payload':body})
+    _insert_relation(amos,'counter','bound','rel:contradicts',query['scope'])
+    context={'initiative_id':'goal-one','require_scoped_seeds':True,'scoped_atom_refs':['bound','other']}
+    frame=amos.compile_memory_frame(task_context=context,**query)
+    assert set(frame['source_atom_refs'])=={'bound','counter'}
+    assert {'reason':'requested_scoped_source_unavailable'} in frame['unknowns']
+    assert any('exact_scoped_source' in u['inclusion_reasons'].get('bound',()) for u in frame['units'])
+    empty=amos.compile_memory_frame(task_context={**context,'scoped_atom_refs':['other']},**query)
+    assert not empty['units']
+    with pytest.raises(ValidationError):
+        amos.compile_memory_frame(task_context={**context,'initiative_id':'global'},**query)
+    with pytest.raises(ValidationError):
+        amos.compile_memory_frame(task_context={**context,'scoped_atom_refs':'bound'},**query)
+
+
 def test_source_revision_binds_content_and_survives_unrelated_changes(amos):
     amos.commit_atom({'id':'watched','type':'semantic','payload':{'summary':'Current observation','goal_ref':'one'}})
     def stamp():
         out=amos.compile_memory_frame(need='watch this atom',purpose='check observed content',run_policy=False,
-            task_context={'bind_page_sources':True},token_or_byte_budget={'tokens':5000})
-        return next(u['source_revision_digest'] for u in out['units'] if 'watched' in u['source_atom_refs'])
+            task_context={'initiative_id':'one','require_scoped_seeds':True,'scoped_atom_refs':['watched'],
+                          'bind_page_sources':True},token_or_byte_budget={'tokens':5000})
+        return out['units'][0]['source_revision_digest']
     before=stamp()
     amos.commit_atom({'id':'unrelated','type':'semantic','payload':{'summary':'Unrelated receipt'}})
     assert stamp()==before
     amos.update_atom('watched',payload_patch={'summary':'Corrected observation'})
     assert stamp()!=before
+
+
+def test_external_evidence_query_keeps_a_goal_available_as_context(amos):
+    amos.commit_atom({'id':'scope_goal','type':'goal',
+        'payload':{'objective':'Which source establishes the valve limit?','goal_ref':'inquiry'}})
+    common=dict(need='Which source establishes the valve limit?', purpose='inspect applicable evidence',
+                token_or_byte_budget={'tokens':6000},run_policy=False)
+    ctx={'initiative_id':'inquiry','require_scoped_seeds':True,'seed_purpose':'supporting_observations'}
+    frame=amos.compile_memory_frame(task_context=ctx,**common)
+    assert not frame['units'] and frame['page_index'][0]['source_atom_refs']==['scope_goal']
+    assert {'reason':'initiative_context_only','unit_count':1} in frame['unknowns']
+    page=amos.load_memory_page(frame_id=frame['frame_id'],revision=frame['revision'],page=frame['page_index'][0],
+                               run_policy=False)
+    assert 'scope_goal' in page['source_atom_refs']
+    amos.commit_atom({'id':'scope_counter','type':'semantic','payload':{'summary':'The inspection failed.'}})
+    _insert_relation(amos,'scope_goal','scope_counter','rel:contradicts')
+    current=amos.compile_memory_frame(task_context=ctx,**common)
+    assert {'scope_goal','scope_counter'} <= set(current['source_atom_refs'])
