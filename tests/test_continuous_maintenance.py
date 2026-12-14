@@ -184,6 +184,25 @@ def test_admission_loss_and_corrupt_inherited_chunk(amos):
     assert len(amos.store.list_live_events()) == 1
 
 
+def test_incremental_rollover_replays_and_resumes(amos):
+    # Reach the real rollover interval with distinct, recoverable head changes.
+    for revision in range(1, 132):
+        first = advance(amos, revision)
+        result = compact(amos)
+        if revision < 129:
+            continue
+        manifest = amos.store.conn.execute(
+            "SELECT state_blob FROM amos_journal_snapshots WHERE snapshot_id=?",
+            (result["snapshot_id"],),
+        ).fetchone()[0]
+        assert json.loads(manifest).get("depth", 0) == {129: 128, 130: 0, 131: 1}[revision]
+        state = amos.store.latest_journal_snapshot()["state"]
+        assert state == amos.store.recover_previous_snapshot()["state"]
+        assert len(state["head_history"]) == revision
+        assert advance(amos, revision) == first
+        assert amos.verify_replay()["status"] == amos.verify_journal_chain()["status"] == "ok"
+
+
 def test_concurrent_compaction_skips_instead_of_collecting_staging(tmp_path, monkeypatch):
     path = tmp_path / "active.db"
     with closing(Amos(path)) as service, closing(Amos(path)) as other:
