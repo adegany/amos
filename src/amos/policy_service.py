@@ -1771,17 +1771,20 @@ class PolicyService:
             for index in indexes
         }
         max_index_lag = max(index_lag.values(), default=0)
+        protected_heads = sum(
+            1 for atom in active_atoms if atom["id"] in head_anchored_refs
+        )
         pressure_eligible = [
             atom
-            for atom in atoms
-            if self._pressure_archive_eligible(
+            for atom in active_atoms
+            if atom["id"] not in head_anchored_refs and self._pressure_archive_eligible(
                 atom, decay=decay, scope={}, lifecycle_state="active"
             )
         ]
         proposed_pressure_eligible = [
             atom
-            for atom in atoms
-            if self._pressure_archive_eligible(
+            for atom in proposed_atoms
+            if atom["id"] not in head_anchored_refs and self._pressure_archive_eligible(
                 atom, decay=decay, scope={}, lifecycle_state="proposed"
             )
         ]
@@ -1817,6 +1820,8 @@ class PolicyService:
         capacity_near_limit = capacity_utilization >= 1.0 - capacity_headroom_ratio
 
         warnings: list[str] = []
+        if protected_heads >= min(max_atoms, max_active_atoms):
+            warnings.append("active_heads_reach_lifecycle_capacity")
         if hot_count > max_atoms:
             warnings.append("active_atom_count_exceeds_decay_max_atoms")
             if (
@@ -1876,6 +1881,10 @@ class PolicyService:
             if hot_count > max_atoms
             else "within_limit",
             "pressure_cleanup": {
+                "protected_active_heads": protected_heads,
+                "remaining_capacity_after_heads": max(
+                    0, min(max_atoms, max_active_atoms) - protected_heads
+                ),
                 "policyless_fallback_enabled": bool(
                     decay.get("pressure_archive_policyless", True)
                 ),
@@ -2296,7 +2305,8 @@ class PolicyService:
         if max_deletions:
             with self.store.read_snapshot():
                 atoms = sorted(
-                    self.store.list_atoms_filtered(include_deleted=True),
+                    (self.store.workset.cleanup_candidates() if self.store.workset
+                     else self.store.list_atoms_filtered(include_deleted=True)),
                     key=lambda atom: (
                         str(
                             atom.get("last_accessed")
@@ -2971,32 +2981,48 @@ class PolicyService:
         unresolved_source_refs so maintenance never discards provenance.
         """
 
-        all_atoms = self.store.list_atoms_filtered(include_deleted=True)
-        atom_refs = {
-            str(atom.get("id") or "")
-            for atom in all_atoms
-            if str(atom.get("id") or "")
-        }
-        evidence_refs = self.store.evidence_ids()
-        candidate_atoms = [
-            atom
-            for atom in all_atoms
-            if not atom.get("deleted")
-            and atom.get("lifecycle_state") in {"active", "proposed"}
-            and maintenance_scope_visible(atom.get("scope", {}), scope)
-        ]
-        candidate_edges = [
-            edge
-            for edge in self.store.list_edges()
-            if edge.get("lifecycle_state", "active") == "active"
-            and maintenance_scope_visible(edge.get("scope", {}), scope)
-        ]
+        revision = None
+        if self.store.workset:
+            revision, candidate_atoms, candidate_edges, atom_refs, evidence_refs = (
+                self.store.workset.references(scope, max_repairs)
+            )
+        else:
+            all_atoms = self.store.list_atoms_filtered(include_deleted=True)
+            atom_refs = {
+                str(atom.get("id") or "")
+                for atom in all_atoms
+                if str(atom.get("id") or "")
+            }
+            evidence_refs = self.store.evidence_ids()
+            candidate_atoms = [
+                atom
+                for atom in all_atoms
+                if not atom.get("deleted")
+                and atom.get("lifecycle_state") in {"active", "proposed"}
+                and maintenance_scope_visible(atom.get("scope", {}), scope)
+            ]
+            candidate_edges = [
+                edge
+                for edge in self.store.list_edges()
+                if edge.get("lifecycle_state", "active") == "active"
+                and maintenance_scope_visible(edge.get("scope", {}), scope)
+            ]
         actions: list[dict[str, Any]] = []
         projected_atoms: list[dict[str, Any]] = []
         projected_edges: list[dict[str, Any]] = []
         now = utc_now()
 
         with self.store.transaction() as conn:
+            if revision is not None and revision != self.store.memory_revision() and (
+                candidate_atoms or candidate_edges
+            ):
+                # Do not replace a newer atom from a stale read. The next
+                # pass rediscovers outstanding repairs from the live rows.
+                return {
+                    "status": "stale", "reason": "revision_advanced_before_reference_repair",
+                    "actions": [], "action_count": 0, "projected_atoms": [],
+                    "projected_edges": [], "truncated": True, "event": None,
+                }
             for atom in candidate_atoms:
                 if len(actions) >= max_repairs:
                     break
@@ -3196,7 +3222,8 @@ class PolicyService:
         projected_edges: list[dict[str, Any]] = []
         now = utc_now()
         planning_revision = self.store.memory_revision()
-        current_head_refs = {
+        workset = self.store.workset
+        current_head_refs = workset.head_refs(scope) if workset else {
             str(head.get("head_ref") or "")
             for head in self.store.list_memory_heads()
             if str(head.get("head_ref") or "")
@@ -3211,8 +3238,11 @@ class PolicyService:
         terminal_head_plans: list[
             tuple[dict[str, Any], dict[str, Any]]
         ] = []
-        for head_ref in sorted(current_head_refs):
-            atom = self.store.get_atom(head_ref)
+        possible_heads = (
+            workset.head_actions(current_head_refs) if workset else
+            (self.store.get_atom(ref) for ref in sorted(current_head_refs))
+        )
+        for atom in possible_heads:
             if atom is None or atom.get("deleted"):
                 continue
             terminal_archive = self._terminal_current_head_archive_allowed(atom)
@@ -3240,23 +3270,15 @@ class PolicyService:
                     },
                 )
             )
-        superseded_refs = (
-            self._active_superseded_refs()
-            if decay.get("archive_superseded", True)
-            else {}
-        )
-        atoms_by_ref = {
-            atom["id"]: atom
-            for atom in self.store.list_atoms_filtered(
+        superseded_refs = {}
+        if decay.get("archive_superseded", True):
+            superseded_refs = workset.replacements() if workset else self._active_superseded_refs()
+        if workset:
+            atoms = list(workset.decay_atoms(current_head_refs, superseded_refs, require_atom_policy))
+        else:
+            atoms = self.store.list_atoms_filtered(
                 lifecycle_states=["active", "proposed", "superseded"]
             )
-        }
-        for atom in self.store.list_atoms_filtered(
-            lifecycle_states=["active", "proposed", "superseded"],
-            atom_ids=sorted(superseded_refs),
-        ):
-            atoms_by_ref[atom["id"]] = atom
-        atoms = list(atoms_by_ref.values())
         planned: list[tuple[dict[str, Any], dict[str, Any]]] = list(
             terminal_head_plans
         )
@@ -3276,7 +3298,7 @@ class PolicyService:
             package_digest = str(payload.get("package_digest") or "")
             if plugin_name and package_digest:
                 current_plugin_digests[plugin_name] = package_digest
-        historically_satisfied_commitments = {
+        historically_satisfied_commitments = workset.satisfied_commitments() if workset else {
             str(edge.get("target_ref") or "")
             for edge in self.store.list_edges(include_deleted=True)
             if edge.get("relation") == "rel:satisfied_commitment"
@@ -3609,7 +3631,9 @@ class PolicyService:
                         "current_revision": current_revision,
                     }
                     break
-                current_head_refs_for_batch = {
+                current_head_refs_for_batch = workset.head_refs(
+                    {}, candidates=[atom["id"] for atom, _, _ in batch]
+                ) if workset else {
                     str(head.get("head_ref") or "")
                     for head in self.store.list_memory_heads_from_connection(conn)
                     if str(head.get("head_ref") or "")
@@ -4144,7 +4168,7 @@ class PolicyService:
     ) -> list[dict[str, Any]]:
         distillation = dict(policy["distillation"])
         candidate_types = set(distillation["candidate_types"])
-        active_semantics = self.store.list_atoms_filtered(
+        active_semantics = self.store.workset.coverage_rows() if self.store.workset else self.store.list_atoms_filtered(
             types=["semantic"],
             lifecycle_states=["active"],
         )

@@ -722,7 +722,8 @@ class ContinuityService:
                 # already handled by prepare_atoms() under this writer.
                 if not self.REUSE_SUCCESSOR_INDEX:
                     successor = self._attach_search_index(successor)
-                successor = normalize_atom(successor, require_id=True)
+                # prepare_atoms normalized the pinned input and assigned its
+                # canonical id. Only the service-owned lineage list changed.
                 prepared_by_id[successor_ref] = successor
                 for index, atom in enumerate(prepared):
                     if atom["id"] == successor_ref:

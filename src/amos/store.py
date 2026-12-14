@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-from . import journal_chunks
+from . import journal_chunks, journal_fold
 from .errors import RequestDeadlineExceeded
 from .journal_replay import (
     empty_replay_state,
@@ -216,6 +216,17 @@ class SQLiteStore:
     """
 
     backend_name = "sqlite"
+    workset = None
+    journal_proofs = None
+
+    def enable_bounded_maintenance(self):
+        """Opt in only on the scheduled worker connection."""
+        from .policy_workset import PolicyWorkset
+
+        with self.transaction(lane="maintenance") as conn:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_evidence_time ON amos_evidence(captured_at)")
+        self.workset = PolicyWorkset(self)
+        self.journal_proofs = {}
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -1675,7 +1686,9 @@ class SQLiteStore:
         payload_digest: str,
         event_id: str,
         response: Mapping[str, Any],
+        _encoded_response: str | None = None,
     ) -> None:
+        encoded = _encoded_response if _encoded_response is not None else canonical_json(response)
         conn.execute(
             """
             INSERT INTO amos_idempotency(
@@ -1683,7 +1696,7 @@ class SQLiteStore:
             )
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (actor, key, payload_digest, event_id, canonical_json(response), utc_now(),
+            (actor, key, payload_digest, event_id, encoded, utc_now(),
              int(response.get("profile") in (
                  "amos.transaction-receipt.v1", "amos.capture-receipt.v1",
              ))),
@@ -1834,7 +1847,7 @@ class SQLiteStore:
 
     def list_evidence(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT * FROM amos_evidence ORDER BY captured_at DESC"
+            "SELECT * FROM amos_evidence ORDER BY captured_at DESC, rowid ASC"
         ).fetchall()
         return [self._row_dict(row) for row in rows]
 
@@ -1850,7 +1863,8 @@ class SQLiteStore:
     def iter_evidence_metadata(self) -> Iterator[dict[str, Any]]:
         """Stream the fields needed to select evidence before loading payloads."""
         for row in self.conn.execute(
-            "SELECT evidence_id, captured_at, scope FROM amos_evidence ORDER BY captured_at DESC"
+            "SELECT evidence_id, captured_at, scope FROM amos_evidence "
+            "ORDER BY captured_at DESC, rowid ASC"
         ):
             yield {
                 "evidence_id": row["evidence_id"],
@@ -3896,7 +3910,7 @@ class SQLiteStore:
     def _insert_journal_event_receipts(
         self,
         conn: sqlite3.Connection,
-        receipts: Sequence[Mapping[str, Any]],
+        receipts: Sequence[tuple[Mapping[str, Any], str]],
     ) -> None:
         conn.executemany(
             """
@@ -3925,11 +3939,11 @@ class SQLiteStore:
                     receipt["previous_event_hash"],
                     receipt["checksum"],
                     int(receipt["graph_version"]),
-                    canonical_json(receipt["compact_payload"]),
+                    encoded_payload,
                     receipt["receipt_digest"],
                     receipt["created_at"],
                 )
-                for receipt in receipts
+                for receipt, encoded_payload in receipts
             ],
         )
 
@@ -4481,10 +4495,18 @@ class SQLiteStore:
                     "actual_start_graph_version": actual_start,
                 }
             prefix = (
-                journal_chunks.extendable(self.conn, prior_snapshot, selected)
+                journal_chunks.extendable(
+                    self.conn, prior_snapshot, selected, verified=self.journal_proofs,
+                )
                 if incremental and chunked else None
             )
-            if prefix:
+            fold = None
+            if (prefix is None and self.journal_proofs is not None and chunked
+                    and prior_snapshot and byte_count <= 16 * 1024**2):
+                fold = journal_fold.prepare(self.conn, prior_snapshot, selected)
+            if fold is not None:
+                base_state = None
+            elif prefix:
                 base_state = {"known_edge_ids": prefix.known_edges}
             elif prior_snapshot:
                 base_state = self._decode_journal_blob(
@@ -4506,16 +4528,22 @@ class SQLiteStore:
         if terminal_hash != str(selected[-1]["checksum"]):
             raise ValueError("journal segment terminal checksum mismatch")
 
-        replayed = replay_events(
-            selected,
-            initial_state=base_state,
-            migrated_edge_derivation=migrated_edge_derivation,
-        )
-        snapshot_state = serializable_replay_state(replayed)
+        if fold is None:
+            replayed = replay_events(
+                selected,
+                initial_state=base_state,
+                migrated_edge_derivation=migrated_edge_derivation,
+            )
+            snapshot_state = serializable_replay_state(replayed)
         if chunked:
             codec = journal_chunks.CODEC
             events_archive = journal_chunks.stage(self, selected)
-            state_archive = journal_chunks.stage(self, snapshot_state, prefix=prefix)
+            if fold is not None:
+                state_archive = journal_chunks.stage(
+                    self, {}, encoded_groups=journal_fold.groups(fold)
+                )
+            else:
+                state_archive = journal_chunks.stage(self, snapshot_state, prefix=prefix)
             events_blob, state_blob = events_archive.manifest, state_archive.manifest
             events_bytes, state_bytes = (
                 events_archive.uncompressed,
@@ -4547,17 +4575,15 @@ class SQLiteStore:
         created_at = utc_now()
         if not retain_full_segments:
             retained_segment_events[segment_id] = selected
-        prepared_receipts_by_segment = {
-            retained_segment_id: [
-                self._journal_event_receipt(
-                    event,
-                    segment_id=retained_segment_id,
-                    created_at=created_at,
+        prepared_receipts_by_segment = {}
+        for retained_id, segment_events in retained_segment_events.items():
+            prepared = []
+            for event in segment_events:
+                receipt = self._journal_event_receipt(
+                    event, segment_id=retained_id, created_at=created_at,
                 )
-                for event in segment_events
-            ]
-            for retained_segment_id, segment_events in retained_segment_events.items()
-        }
+                prepared.append((receipt, canonical_json(receipt["compact_payload"])))
+            prepared_receipts_by_segment[retained_id] = prepared
         expected_rows = [
             (str(event["event_id"]), str(event["checksum"])) for event in selected
         ]
@@ -4753,6 +4779,7 @@ class SQLiteStore:
             "start_graph_version": start_version,
             "end_graph_version": end_version,
             "compacted_event_count": len(selected),
+            "snapshot_build": "isolated_fold" if fold else "extend" if prefix else "full",
             "segment_uncompressed_bytes": events_bytes,
             "segment_compressed_bytes": events_size,
             "snapshot_uncompressed_bytes": state_bytes,

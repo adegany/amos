@@ -256,6 +256,22 @@ def _parser() -> argparse.ArgumentParser:
     http.add_argument("--host", default="127.0.0.1")
     http.add_argument("--port", type=int, default=8765)
     http.add_argument(
+        "--pace-model", action="store_true",
+        help="coalesce background builds within a conservative freshness budget",
+    )
+    http.add_argument(
+        "--warm-recent", action="store_true",
+        help="warm a bounded set of recently requested vectors when idle",
+    )
+    http.add_argument(
+        "--native-lsa", action="store_true",
+        help="use the experimental CPython 3.12 build only in the isolated LSA worker",
+    )
+    http.add_argument(
+        "--bounded-maintenance", action="store_true",
+        help="enable continuous maintenance with reduced background policy reads",
+    )
+    http.add_argument(
         "--continuous-maintenance", action="store_true",
         help="run independent model, journal and receipt workers (default off)",
     )
@@ -491,6 +507,8 @@ def _serve(amos: Amos, args: argparse.Namespace) -> dict[str, Any]:
         db_path,
         checkpoint_every=args.checkpoint_every,
         continuous_maintenance=args.continuous_maintenance,
+        bounded_maintenance=args.bounded_maintenance,
+        pace_model=args.pace_model, warm_recent=args.warm_recent, native_lsa=args.native_lsa,
         maintenance_processor_paths=args.maintenance_processor,
         governance_principals=parse_json_arg(args.governance_principals),
     )

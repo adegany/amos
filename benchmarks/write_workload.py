@@ -21,6 +21,10 @@ class ProjectWrites:
         self.width = len(kinds)
         self.words = args.words
         self.size = args.value_bytes
+        self.noisy = args.noisy_project
+        self.lifetime = args.project_lifetime
+        self.cycle = Counter()
+        self.slot_counts = Counter()
         self.locks = [threading.Lock() for _ in range(args.clients)]
         self.versions = {}
         self.workflow = None
@@ -67,9 +71,15 @@ class ProjectWrites:
         if kind == "put":
             key = f"put-{n}"
             return "put", key, self.memory.put("load", {"value": "x" * self.size}, key)
-        slot = (n // self.width) % len(self.locks)
+        cycle = n // self.width
+        slot = cycle % len(self.locks)
+        if self.noisy and len(self.locks) > 1:
+            slot = 0 if cycle % 5 else 1 + (cycle // 5) % (len(self.locks) - 1)
         project = f"{kind}-{slot}"
         with self.locks[slot]:
+            self.slot_counts[slot] += 1
+            if kind == "lifecycle":
+                return self._step_project(slot)
             version = self.versions[project]
             if kind == "advance":
                 prior = f"{project}-{version}"
@@ -100,6 +110,35 @@ class ProjectWrites:
             self.versions[project] += 1
             return kind, project, version + 1, ref
 
+    def _step_project(self, slot):
+        # Exercise AMOS's explicit terminal-head contract on synthetic series.
+        # This is separate from the end-to-end Jev save measurement.
+        series, index = divmod(self.cycle[slot], self.lifetime)
+        project = f"cycle-{slot}-{series}"
+        version = index + 1
+        terminal = version == self.lifetime
+        ref = f"{project}-v{version}"
+        atom = {
+            "type": "goal", "id": ref, "scope": self.memory.scope,
+            "payload": {"objective": "Review evidence", "project_ref": project,
+                        "revision": version, "status": "closed" if terminal else "active",
+                        "summary": "review " * self.words},
+        }
+        if terminal:
+            atom["decay_policy"] = {"retain_archived_head": True}
+        result = self.memory.client.commit_memory_transaction(
+            actor=self.memory.agent_id, scope=self.memory.scope, idempotency_key=ref,
+            atoms=[atom], receipt_source_type="lifecycle",
+            head_updates=[{
+                "series_kind": "project_work", "series_id": project, "new_head_ref": ref,
+                "expected_head_ref": f"{project}-v{index}" if index else None,
+                "expected_head_version": index,
+            }],
+        )
+        assert result["heads"][0]["head_version"] == version
+        self.cycle[slot] += 1
+        return "lifecycle", project, version, result["receipt_id"]
+
     def verify(self, store, check):
         if check[0] == "put":
             _, key, ref = check
@@ -120,6 +159,12 @@ class ProjectWrites:
         if not atom or atom["payload"]["revision"] != version:
             return False
         payload = evidence["payload"]
+        if kind == "lifecycle":
+            terminal = version == self.lifetime
+            return (row["journal_event_id"] == payload.get("event_id")
+                    and atom["id"] == f"{project}-v{version}"
+                    and atom["payload"]["status"] == ("closed" if terminal else "active")
+                    and (not terminal or atom["decay_policy"].get("retain_archived_head") is True))
         if kind == "advance":
             return row["journal_event_id"] == (
                 payload.get("event_id") or payload.get("event", {}).get("event_id")
@@ -157,6 +202,8 @@ class WriteTrace:
         self.client = client
         self.wal = db_path.with_name(db_path.name + "-wal")
         self.gc_runs = 0
+        self.gc_ns = 0
+        self.gc_start = 0
         self.lock = threading.Lock()
         server.write_trace = client.write_trace = self.mark
         gc.callbacks.append(self.collect)
@@ -166,8 +213,12 @@ class WriteTrace:
         self.server.write_trace = self.client.write_trace = None
 
     def collect(self, phase, info):
-        if phase == "stop":
+        if phase == "start":
+            self.gc_start = time.monotonic_ns()
+        elif self.gc_start:
             self.gc_runs += 1
+            self.gc_ns += time.monotonic_ns() - self.gc_start
+            self.gc_start = 0
 
     def mark(self, key, stage):
         if key.startswith("trial-"):
@@ -182,7 +233,8 @@ class WriteTrace:
                 sequence = stream.read(16)[12:16]
         except FileNotFoundError:
             sequence = None
-        return (self.gc_runs, self.server.memory_policy_worker.status()["run_count"], sequence)
+        return (self.gc_runs, self.server.memory_policy_worker.status()["run_count"], sequence,
+                self.gc_ns)
 
     def finish(self, key, kind, scheduled, started, ended, cpu, before):
         after = self.counters()
@@ -203,6 +255,7 @@ class WriteTrace:
             process_cpu=round(1000 * cpu, 4),
             requests=sum(stage == "request" for stage, _ in events),
             gc=after[0] - before[0], policy_ticks=after[1] - before[1],
+            gc_elapsed=round((after[3] - before[3]) / 1e6, 4),
             wal_restart=int(before[2] != after[2]),
         )
         self.rows[kind].append(row)

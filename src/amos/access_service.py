@@ -69,6 +69,7 @@ class AccessService:
         response: Mapping[str, Any],
         *,
         payload_digest: str | None = None,
+        encoded_response: str | None = None,
     ) -> None:
         if not idempotency_key:
             return
@@ -79,6 +80,7 @@ class AccessService:
             payload_digest=payload_digest or digest(payload),
             event_id=event["event_id"],
             response=response,
+            **({"_encoded_response": encoded_response} if encoded_response is not None else {}),
         )
 
 

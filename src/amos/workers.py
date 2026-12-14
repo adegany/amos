@@ -21,8 +21,13 @@ class ContinuousMaintenance:
     pressure retention overrides or forced policy runs originate here.
     """
 
-    def __init__(self, factory, admission):
+    def __init__(self, factory, admission, *, bounded=False, pace_model=False, warm_idle=None,
+                 native_lsa=False):
         self._admission = admission
+        self._pace_model = pace_model
+        self._warm_idle = warm_idle
+        self._model_due = None
+        self._max_build = 0.0
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._services = {}
@@ -31,6 +36,10 @@ class ContinuousMaintenance:
         try:
             for name in ("model", "journal", "idempotency"):
                 self._services[name] = factory()
+                if native_lsa and name == "model":
+                    self._services[name].indexes.native_lsa = True
+                if bounded and name == "journal":
+                    self._services[name].store.journal_proofs = {}
                 self._stats[name] = dict(
                     runs=0, completed=0, errors=0, deferred=0,
                     stale=0, running=False, last_ms=0, max_ms=0,
@@ -109,12 +118,35 @@ class ContinuousMaintenance:
             options = policy["maintenance"]
             if not (options["enabled"] and options["rebuild_indexes"]):
                 return "disabled", 0
+            start = time.monotonic()
+            visibility = store.model_fences()[1]
+            if self._pace_model and self._model_due:
+                due, old_policy, fence, published = self._model_due
+                if (start < due and visibility == fence and policy == old_policy
+                        and published == store.published_model()):
+                    return "coalesced", 0
+            self._model_due = None
             result = service.indexes._rebuild_derived_indexes(
                 rebuild_text_index=False, online=True, can_publish=allowed,
             )
-            return result["status"], int(
+            count = int(
                 result["status"] == "rebuilt" or result.get("published_partial_progress", False)
             )
+            if count and self._pace_model:
+                # Measure from input capture, leaving two observed build times
+                # plus three seconds for a retry, scheduling and admission.
+                self._max_build = max(self._max_build, time.monotonic() - start)
+                period = max(0, min(12, 27 - 2 * self._max_build))
+                self._model_due = (start + period, policy, visibility, store.published_model())
+            if count and self._warm_idle:
+                warmed = service.indexes.prime_recent(
+                    allowed=lambda: self._allowed() and self._warm_idle()
+                    and not store.writer_status()["waiting"],
+                )
+                with self._lock:
+                    stats = self._stats["model"]
+                    stats["warmed"] = stats.get("warmed", 0) + warmed
+            return result["status"], count
         cleanup = policy["storage_cleanup"]
         if not cleanup["enabled"] or cleanup["trigger"] == "idle":
             return "disabled", 0
@@ -151,6 +183,11 @@ class ContinuousMaintenance:
         )
         if result["status"] == "error":
             raise RuntimeError(result["reason"])
+        build = result.get("snapshot_build")
+        if build:
+            with self._lock:
+                record = self._stats[name]
+                record[build] = record.get(build, 0) + 1
         return result["status"], result.get("compacted_event_count", 0)
 
 

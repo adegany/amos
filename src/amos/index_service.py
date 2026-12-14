@@ -1,6 +1,7 @@
 """IndexService implementation for the AMOS service facade."""
 
 import threading
+import time
 import hashlib
 import json
 from pathlib import Path
@@ -34,7 +35,7 @@ def _isolated_components(matrix, *, count, labels):
     return [(value, vector) for value, vector in result]
 
 
-def _isolated_lsa(**inputs):
+def _isolated_lsa(*, native=False, **inputs):
     """Compute only from pinned inputs, with no open database or WAL reader."""
     check_deadline("lsa_cpu")
     job = json.dumps(inputs, allow_nan=False, separators=(",", ":")).encode()
@@ -48,6 +49,7 @@ def _isolated_lsa(**inputs):
                 "-B",
                 "-S",
                 str(Path(__file__).with_name("_lsa_worker.py")),
+                *(["--native"] if native else []),
             ],
             input=job,
             stdout=subprocess.PIPE,
@@ -114,6 +116,17 @@ class VectorModelSnapshotCache:
             self._vectors[key] = result
             if len(self._vectors) > 8192:
                 self._vectors.popitem(last=False)
+        return list(result)
+
+    def recent_ids(self, store_key, limit):
+        """Inspect a bounded LRU suffix. Do not retain text or request context."""
+        result = {}
+        with self._condition:
+            for n, key in enumerate(reversed(self._vectors)):
+                if n >= 256 or len(result) >= limit:
+                    break
+                if key[0] == store_key and key[5]:
+                    result[key[5]] = None
         return list(result)
 
     def get_or_load(
@@ -187,6 +200,8 @@ def _content_token(token: str) -> bool:
 
 
 class IndexService:
+    native_lsa = False
+
     def __init__(
         self,
         store: Any,
@@ -858,6 +873,34 @@ class IndexService:
             "indexes": [lexical, lsa_index, graph],
         }
 
+    def prime_recent(self, *, allowed, limit=64, budget=0.025):
+        """Warm exact generation keys only, with no packet, visibility or feedback cache."""
+        until = time.monotonic() + min(0.05, budget)
+        ids = self._vector_model_snapshots.recent_ids(self.store._runtime_key, min(64, limit))
+        if not ids or not allowed():
+            return 0
+        with self.store.read_snapshot():
+            model = self.store.published_model()
+            fences = self.store.model_fences()
+        if not model:
+            return 0
+        count = 0
+        for start in range(0, len(ids), 8):
+            if time.monotonic() >= until or not allowed():
+                break
+            with self.store.read_snapshot():
+                if model != self.store.published_model() or fences != self.store.model_fences():
+                    break
+                self._sync_smp_vector_model()
+                for atom in self.store.list_atoms_filtered(
+                    atom_ids=ids[start:start + 8], lifecycle_states=["active"]
+                ):
+                    if time.monotonic() >= until or not allowed():
+                        return count
+                    self._atom_search_index(atom)
+                    count += 1
+        return count
+
     def prime_vectors(self, limit: int = 512) -> int:
         with self.store.read_snapshot():
             model = self.store.published_model()
@@ -905,13 +948,13 @@ class IndexService:
             rows = self.store.token_atom_index_rows(max_terms=max_terms)
         # Building the dense co-occurrence matrix can occupy the interpreter
         # for seconds on long documents. Move that work alongside the solver.
-        builder = self._compute_lsa_vectors
+        inputs = dict(rows=rows, graph_version=graph_version,
+                      dimensions=dimensions, max_terms=max_terms)
         if background and max_terms >= 96 and len(rows) >= 96:
-            builder = _isolated_lsa
-        return builder(
-            rows=rows, graph_version=graph_version,
-            dimensions=dimensions, max_terms=max_terms,
-        )
+            if self.native_lsa:
+                return _isolated_lsa(native=True, **inputs)
+            return _isolated_lsa(**inputs)
+        return self._compute_lsa_vectors(**inputs)
 
     @staticmethod
     def _compute_lsa_vectors(

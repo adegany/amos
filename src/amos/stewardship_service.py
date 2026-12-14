@@ -473,29 +473,32 @@ class StewardshipService:
     ) -> dict[str, Any]:
         scope = dict(scope or {})
         self._sync_smp_vector_model()
-        atoms = [
-            atom
-            for atom in self.store.list_atoms_filtered()
-            if not atom.get("deleted") and scope_visible(atom["scope"], scope)
-        ]
-        if target_refs:
-            allowed = set(target_refs)
-            atoms = [atom for atom in atoms if atom["id"] in allowed]
-        total_atom_count = len(atoms)
-        if max_atoms is not None:
-            atoms.sort(
-                key=lambda atom: (
-                    str(
-                        atom.get("observed_at")
-                        or atom.get("updated_at")
-                        or atom.get("created_at")
-                        or ""
+        if self.store.workset and max_atoms is not None and not target_refs:
+            atoms, total_atom_count = self.store.workset.smp(scope, max(1, int(max_atoms or 1)))
+        else:
+            atoms = [
+                atom
+                for atom in self.store.list_atoms_filtered()
+                if not atom.get("deleted") and scope_visible(atom["scope"], scope)
+            ]
+            if target_refs:
+                allowed = set(target_refs)
+                atoms = [atom for atom in atoms if atom["id"] in allowed]
+            total_atom_count = len(atoms)
+            if max_atoms is not None:
+                atoms.sort(
+                    key=lambda atom: (
+                        str(
+                            atom.get("observed_at")
+                            or atom.get("updated_at")
+                            or atom.get("created_at")
+                            or ""
+                        ),
+                        str(atom.get("id") or ""),
                     ),
-                    str(atom.get("id") or ""),
-                ),
-                reverse=True,
-            )
-            atoms = atoms[: max(1, int(max_atoms or 1))]
+                    reverse=True,
+                )
+                atoms = atoms[: max(1, int(max_atoms or 1))]
         shape_reports = [self.smp.validate_shape(atom) for atom in atoms]
         clusters = self.smp.cluster(atoms)
         conflicts = self.smp.detect_conflicts(atoms)
@@ -580,20 +583,24 @@ class StewardshipService:
         # writer. Exact reads then blocked while publishing packet receipts.
         with self.store.read_snapshot():
             planning_revision = self.store.memory_revision()
-            visible_atoms = self.store.list_atoms_filtered()
-            atoms_by_ref = {
-                str(atom["id"]): atom
-                for atom in visible_atoms
-                if str(atom.get("id") or "")
-            }
-            atoms = [
-                atom
-                for atom in visible_atoms
-                if not atom.get("deleted")
-                and atom.get("lifecycle_state") == "active"
-                and maintenance_scope_visible(atom["scope"], scope)
-            ]
-            atoms.sort(key=lambda atom: str(atom.get("id") or ""))
+            workset = self.store.workset if atom_limit is not None and not approved_by else None
+            if workset:
+                atoms = workset.steward(scope, cursor, atom_limit)
+            else:
+                visible_atoms = self.store.list_atoms_filtered()
+                atoms_by_ref = {
+                    str(atom["id"]): atom
+                    for atom in visible_atoms
+                    if str(atom.get("id") or "")
+                }
+                atoms = [
+                    atom
+                    for atom in visible_atoms
+                    if not atom.get("deleted")
+                    and atom.get("lifecycle_state") == "active"
+                    and maintenance_scope_visible(atom["scope"], scope)
+                ]
+                atoms.sort(key=lambda atom: str(atom.get("id") or ""))
             ordered_atoms = atoms
             wrapped = False
             if atom_limit is not None and atoms:
@@ -628,36 +635,43 @@ class StewardshipService:
             smp_outputs = self.smp.cluster(
                 selected_atoms
             ) + self.smp.detect_conflicts(selected_atoms)
-            edges = self.store.list_edges()
             live_attachment_relations = {
                 "rel:attributed_to",
                 "rel:has_capability",
                 "rel:has_limitation",
                 "rel:made_commitment",
             }
-            invalid_attachment_candidates: list[str] = []
-            proposed_endpoint_candidates: list[str] = []
-            for edge in edges:
-                edge_id = str(edge.get("edge_id") or "")
-                endpoints = (
-                    atoms_by_ref.get(str(edge.get("source_ref") or "")),
-                    atoms_by_ref.get(str(edge.get("target_ref") or "")),
+            if workset:
+                invalid_attachment_candidates, proposed_endpoint_candidates, edge_count = (
+                    workset.steward_edges(live_attachment_relations)
                 )
-                if edge.get("relation") in live_attachment_relations and any(
-                    endpoint is None
-                    or endpoint.get("deleted")
-                    or endpoint.get("lifecycle_state") != "active"
-                    for endpoint in endpoints
-                ):
-                    invalid_attachment_candidates.append(edge_id)
-                    continue
-                if edge.get("lifecycle_state") == "active" and any(
-                    endpoint is not None
-                    and not endpoint.get("deleted")
-                    and endpoint.get("lifecycle_state") == "proposed"
-                    for endpoint in endpoints
-                ):
-                    proposed_endpoint_candidates.append(edge_id)
+                edges = []
+            else:
+                edges = self.store.list_edges()
+                edge_count = len(edges)
+                invalid_attachment_candidates: list[str] = []
+                proposed_endpoint_candidates: list[str] = []
+                for edge in edges:
+                    edge_id = str(edge.get("edge_id") or "")
+                    endpoints = (
+                        atoms_by_ref.get(str(edge.get("source_ref") or "")),
+                        atoms_by_ref.get(str(edge.get("target_ref") or "")),
+                    )
+                    if edge.get("relation") in live_attachment_relations and any(
+                        endpoint is None
+                        or endpoint.get("deleted")
+                        or endpoint.get("lifecycle_state") != "active"
+                        for endpoint in endpoints
+                    ):
+                        invalid_attachment_candidates.append(edge_id)
+                        continue
+                    if edge.get("lifecycle_state") == "active" and any(
+                        endpoint is not None
+                        and not endpoint.get("deleted")
+                        and endpoint.get("lifecycle_state") == "proposed"
+                        for endpoint in endpoints
+                    ):
+                        proposed_endpoint_candidates.append(edge_id)
 
             invalid_attachment_candidates.sort()
             proposed_endpoint_candidates.sort()
@@ -688,7 +702,12 @@ class StewardshipService:
             intrinsic_edge_plans: list[tuple[str, dict[str, Any]]] = []
             for atom in selected_atoms:
                 for edge in self._intrinsic_edges_for_atom(atom):
-                    existing_edge = existing_edges.get(str(edge["edge_id"]))
+                    key = str(edge["edge_id"])
+                    existing_edge = existing_edges.get(key)
+                    if workset and existing_edge is None and key not in planned_deleted_edge_ids:
+                        existing_edge = self.store.get_edge(key)
+                        if existing_edge is not None and existing_edge.get("deleted"):
+                            existing_edge = None
                     if existing_edge is not None:
                         evidence_refs = sorted(
                             {
@@ -837,7 +856,7 @@ class StewardshipService:
                 "total_atom_count": len(atoms),
                 "selected_atom_count": len(selected_atoms),
                 "max_atoms": atom_limit,
-                "total_edge_count": len(edges),
+                "total_edge_count": edge_count,
                 "candidate_edge_mutation_count": len(
                     {
                         *invalid_attachment_candidates,
@@ -1067,59 +1086,77 @@ class StewardshipService:
         # processor execution always supplies an explicit bounded request.
         request = request or MaintenanceWindowRequest(lifecycle_states=())
         lifecycle_states = set(request.lifecycle_states)
-        visible_atoms = [
-            atom
-            for atom in self.store.list_atoms_filtered(prioritize_hot=True)
-            if not atom.get("deleted")
-            and maintenance_scope_visible(atom["scope"], scope)
-            and (
-                not lifecycle_states
-                or str(atom.get("lifecycle_state") or "") in lifecycle_states
-            )
-        ]
-        atom_types = set(request.atom_types)
-        graph_profiles = set(request.graph_metadata_profiles)
-        candidates = [
-            atom
-            for atom in visible_atoms
-            if (not atom_types or str(atom.get("type") or "") in atom_types)
-            and (
-                not graph_profiles
-                or self._maintenance_atom_profile(atom) in graph_profiles
-            )
-        ]
         caller_limit = max(1, int(max_atoms or 1))
         effective_limit = (
             min(caller_limit, request.max_atoms)
             if request.max_atoms is not None
             else caller_limit
         )
-        atoms = candidates[:effective_limit]
-        if request.include_graph_neighbors and len(atoms) < effective_limit:
-            selected_refs = {str(atom["id"]) for atom in atoms}
-            all_edges = self.store.list_edges()
-            neighbor_refs = {
-                str(endpoint)
-                for edge in all_edges
-                for endpoint in (edge.get("source_ref"), edge.get("target_ref"))
-                if (
-                    edge.get("source_ref") in selected_refs
-                    or edge.get("target_ref") in selected_refs
+        if (self.store.workset and not scope and not request.graph_metadata_profiles
+                and not request.include_graph_neighbors):
+            with self.store.read_snapshot():
+                atoms, edges, visible_count, lifecycle_counts, type_counts = self.store.workset.window(
+                    request, effective_limit
                 )
-            }
-            for atom in visible_atoms:
-                atom_ref = str(atom.get("id") or "")
-                if atom_ref in neighbor_refs and atom_ref not in selected_refs:
-                    atoms.append(atom)
-                    selected_refs.add(atom_ref)
-                    if len(atoms) >= effective_limit:
-                        break
-        atom_refs = {atom["id"] for atom in atoms}
-        edges = [
-            edge
-            for edge in self.store.list_edges()
-            if edge["source_ref"] in atom_refs or edge["target_ref"] in atom_refs
-        ]
+            atom_refs = {atom["id"] for atom in atoms}
+            candidate_count = sum(type_counts.values())
+        else:
+            visible_atoms = [
+                atom
+                for atom in self.store.list_atoms_filtered(prioritize_hot=True)
+                if not atom.get("deleted")
+                and maintenance_scope_visible(atom["scope"], scope)
+                and (
+                    not lifecycle_states
+                    or str(atom.get("lifecycle_state") or "") in lifecycle_states
+                )
+            ]
+            atom_types = set(request.atom_types)
+            graph_profiles = set(request.graph_metadata_profiles)
+            candidates = [
+                atom
+                for atom in visible_atoms
+                if (not atom_types or str(atom.get("type") or "") in atom_types)
+                and (
+                    not graph_profiles
+                    or self._maintenance_atom_profile(atom) in graph_profiles
+                )
+            ]
+            atoms = candidates[:effective_limit]
+            if request.include_graph_neighbors and len(atoms) < effective_limit:
+                selected_refs = {str(atom["id"]) for atom in atoms}
+                all_edges = self.store.list_edges()
+                neighbor_refs = {
+                    str(endpoint)
+                    for edge in all_edges
+                    for endpoint in (edge.get("source_ref"), edge.get("target_ref"))
+                    if (
+                        edge.get("source_ref") in selected_refs
+                        or edge.get("target_ref") in selected_refs
+                    )
+                }
+                for atom in visible_atoms:
+                    atom_ref = str(atom.get("id") or "")
+                    if atom_ref in neighbor_refs and atom_ref not in selected_refs:
+                        atoms.append(atom)
+                        selected_refs.add(atom_ref)
+                        if len(atoms) >= effective_limit:
+                            break
+            atom_refs = {atom["id"] for atom in atoms}
+            edges = [
+                edge
+                for edge in self.store.list_edges()
+                if edge["source_ref"] in atom_refs or edge["target_ref"] in atom_refs
+            ]
+            visible_count = len(visible_atoms)
+            candidate_count = len(candidates)
+            lifecycle_counts: dict[str, int] = {}
+            type_counts: dict[str, int] = {}
+            for atom in candidates:
+                lifecycle = str(atom.get("lifecycle_state") or "unknown")
+                atom_type = str(atom.get("type") or "unknown")
+                lifecycle_counts[lifecycle] = lifecycle_counts.get(lifecycle, 0) + 1
+                type_counts[atom_type] = type_counts.get(atom_type, 0) + 1
         referenced_evidence = {
             str(ref)
             for item in [*atoms, *edges]
@@ -1150,23 +1187,16 @@ class StewardshipService:
         selected_evidence_refs = {
             str(record.get("evidence_id") or "") for record in evidence
         }
-        lifecycle_counts: dict[str, int] = {}
-        type_counts: dict[str, int] = {}
-        for atom in candidates:
-            lifecycle = str(atom.get("lifecycle_state") or "unknown")
-            atom_type = str(atom.get("type") or "unknown")
-            lifecycle_counts[lifecycle] = lifecycle_counts.get(lifecycle, 0) + 1
-            type_counts[atom_type] = type_counts.get(atom_type, 0) + 1
         internal_edges = sum(
             1
             for edge in edges
             if edge.get("source_ref") in atom_refs and edge.get("target_ref") in atom_refs
         )
         coverage = {
-            "visible_atom_count": len(visible_atoms),
-            "candidate_atom_count": len(candidates),
+            "visible_atom_count": visible_count,
+            "candidate_atom_count": candidate_count,
             "selected_atom_count": len(atoms),
-            "truncated_atom_count": max(0, len(candidates) - len(atoms)),
+            "truncated_atom_count": max(0, candidate_count - len(atoms)),
             "candidate_by_lifecycle": dict(sorted(lifecycle_counts.items())),
             "candidate_by_type": dict(sorted(type_counts.items())),
             "internal_edge_count": internal_edges,
@@ -1194,6 +1224,9 @@ class StewardshipService:
         self, *, scope: Mapping[str, Any], referenced_evidence: set[str], limit: int,
     ) -> tuple[list[dict[str, Any]], int]:
         visible_count = 0
+
+        if self.store.workset and not scope:
+            return self.store.workset.evidence(referenced_evidence, limit)
 
         def visible_metadata():
             nonlocal visible_count

@@ -38,7 +38,7 @@ class Prefix:
     uncompressed: int
 
 
-def extendable(conn, previous, events):
+def extendable(conn, previous, events, *, verified=None):
     """Reuse verified v2 maps only for append and head-CAS projections.
 
     Older v2 readers already merge map groups in order. An update to a
@@ -67,6 +67,10 @@ def extendable(conn, previous, events):
     depth = index.get("depth", 0)
     if index["events"] or depth >= 128 or len(manifest) > MANIFEST_LIMIT // 2:
         return None
+    # Cache proofs for at most the preceding manifest. A proof binds
+    # compressed bytes to an already decoded and verified raw digest.
+    # Every pass still reads and hashes every inherited chunk.
+    validated = {}
     groups = []
     known = None
     uncompressed = compressed = 0
@@ -84,14 +88,30 @@ def extendable(conn, previous, events):
             if uncompressed > TOTAL_LIMIT:
                 raise ValueError("journal decode budget exceeded")
             # Check every inherited chunk before retiring the old fallback.
-            compressed += _read(conn, key, length)[1]
+            if verified is None:
+                compressed += _read(conn, key, length)[1]
+            else:
+                payload = _payload(conn, key, length)
+                proof = (length, sha256(payload).digest())
+                if verified.get(key) != proof:
+                    _decode(payload, key, length)
+                validated[key] = proof
+                compressed += len(payload)
         groups.append([kind, name, parts])
     if not isinstance(known, list):
         raise ValueError("missing journal known edge ids")
+    if verified is not None:
+        verified.clear()
+        verified.update(validated)
     return Prefix(groups, depth + 1, known, compressed, uncompressed)
 
 
 def _read(conn, key, length):
+    payload = _payload(conn, key, length)
+    return _decode(payload, key, length), len(payload)
+
+
+def _payload(conn, key, length):
     if not 0 < length <= PART_BYTES:
         raise ValueError("invalid journal chunk length")
     row = conn.execute(
@@ -100,9 +120,13 @@ def _read(conn, key, length):
     ).fetchone()
     if row is None:
         raise ValueError("missing or oversized journal chunk")
+    return row[0]
+
+
+def _decode(payload, key, length):
     decoder = zlib.decompressobj()
     try:
-        raw = decoder.decompress(row[0], length + 1)
+        raw = decoder.decompress(payload, length + 1)
     except zlib.error as exc:
         raise ValueError("invalid compressed journal chunk") from exc
     if (
@@ -112,7 +136,7 @@ def _read(conn, key, length):
         or sha256(raw).hexdigest() != key
     ):
         raise ValueError("journal chunk digest mismatch")
-    return raw, len(row[0])
+    return raw
 
 
 def _groups(value, *, extending=False):
@@ -147,7 +171,7 @@ def _groups(value, *, extending=False):
             yield "map", section, bytes(buf) + b"}"
 
 
-def stage(store, value, *, repair=False, prefix=None) -> Archive:
+def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Archive:
     groups = list(prefix.groups) if prefix else []
     keys = {key for _, _, parts in groups for key, _ in parts}
     uncompressed = prefix.uncompressed if prefix else 0
@@ -169,7 +193,9 @@ def stage(store, value, *, repair=False, prefix=None) -> Archive:
             _read(store.conn, key, length)
         pending.clear()
 
-    for kind, name, raw in _groups(value, extending=prefix is not None):
+    if encoded_groups is None:
+        encoded_groups = _groups(value, extending=prefix is not None)
+    for kind, name, raw in encoded_groups:
         check_deadline("journal_stage")
         uncompressed += len(raw)
         if len(raw) > GROUP_LIMIT or uncompressed > TOTAL_LIMIT:
@@ -215,7 +241,10 @@ def stage(store, value, *, repair=False, prefix=None) -> Archive:
     )
 
 
-def read(conn, manifest, checksum, *, event_id=None):
+def read(conn, manifest, checksum, *, event_id=None, chunk_reader=None):
+    if chunk_reader is None:
+        def chunk_reader(key, length):
+            return _read(conn, key, length)[0]
     if len(manifest) > MANIFEST_LIMIT or sha256(manifest).hexdigest() != checksum:
         raise ValueError("journal manifest digest mismatch")
     index = json.loads(manifest)
@@ -228,7 +257,7 @@ def read(conn, manifest, checksum, *, event_id=None):
         total += length
         if length > GROUP_LIMIT or total > TOTAL_LIMIT:
             raise ValueError("journal decode budget exceeded")
-        value = json.loads(b"".join(_read(conn, key, size)[0] for key, size in parts))
+        value = json.loads(b"".join(chunk_reader(key, size) for key, size in parts))
         if kind == "map":
             result.setdefault(name, {}).update(value)
         elif kind == "field":

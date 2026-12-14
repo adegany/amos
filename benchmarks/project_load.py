@@ -33,6 +33,57 @@ SCOPE = {"system": "cogito", "namespace": "load-test"}
 READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
 
 
+def project_capacity(service, kinds, calls):
+    """Estimate the minimum capacity to keep the fixture and new projects active."""
+    policy = service.memory_policy()["decay"]
+    cycles, extra = divmod(calls, len(kinds))
+    starts = cycles * kinds.count("transition") + kinds[:extra].count("transition")
+    count = service.store.conn.execute(
+        "SELECT count(*) FROM amos_atoms WHERE lifecycle_state='active' AND deleted=0"
+    ).fetchone()[0]
+    threshold = min(policy["max_atoms"], policy["max_active_atoms"])
+    return {
+        "initial_active": count, "new_open_heads": starts,
+        "active_retention_minimum": count + starts, "pressure_at": threshold,
+        "pressure_expected": bool(policy["enabled"] and count + starts >= threshold),
+    }
+
+
+def retention_audit(service):
+    """Check the reopened fixture. Emit counts only and keep scopes anonymous."""
+    store = service.store
+    decay = service.memory_policy()["decay"]
+    scopes = defaultdict(Counter)
+    invalid = 0
+    with store.read_snapshot():
+        heads = {row[0] for row in store.conn.execute(
+            "SELECT DISTINCT head_ref FROM amos_memory_heads WHERE series_kind='project_work'"
+        )}
+        for row in store.conn.execute("""
+            SELECT id,scope,type,lifecycle_state,deleted,decay_policy,created_at,
+                   CASE WHEN lifecycle_state='proposed' THEN payload ELSE '{}' END AS payload
+            FROM amos_atoms ORDER BY scope
+        """):
+            counts = scopes[row["scope"]]
+            state = "deleted" if row["deleted"] else row["lifecycle_state"]
+            counts[state] += 1
+            if row["id"] in heads:
+                heads.remove(row["id"])
+                closed = json.loads(row["decay_policy"]).get("retain_archived_head") is True
+                if closed:
+                    counts["terminal_heads"] += 1
+                else:
+                    counts["open_heads"] += 1
+                if state != "active" and not (closed and state == "archived"):
+                    invalid += 1
+            elif state in ("active", "proposed"):
+                if service.policy._pressure_archive_eligible(
+                    store._row_dict(row), decay=decay, scope={}, lifecycle_state=state,
+                ):
+                    counts["pressure_eligible"] += 1
+    return {"invalid_heads": invalid + len(heads), "scopes": list(scopes.values())}
+
+
 def sample_maintenance(service, server, start):
     """Observe one consistent point in the live store, without requesting work."""
     store = service.store
@@ -157,7 +208,7 @@ def seed(
                     }
                 ],
             )
-        if stress:
+        if stress or hot_limit or active_limit:
             decay = {}
             if hot_limit:
                 decay["max_atoms"] = hot_limit
@@ -178,7 +229,7 @@ def seed(
                         "min_events_per_segment": 8,
                         "retain_tail_events": 8,
                     },
-                },
+                } if stress else None,
             )
         service.indexes.rebuild()
         return evidence
@@ -197,7 +248,7 @@ def run(args):
         if shutil.disk_usage(tmp).free < 2**30:
             raise RuntimeError("Insufficient temporary space")
         kinds = args.mix.split(",") if args.mix else MIX
-        if set(kinds) - {*MIX, "batch", "workspace", "evidence", "advance", "save", "put"}:
+        if set(kinds) - {*MIX, "batch", "workspace", "evidence", "advance", "save", "put", "lifecycle"}:
             raise ValueError("unknown workload class")
         evidence = seed(
             path,
@@ -212,9 +263,29 @@ def run(args):
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
         if args.continuous_maintenance:
             options["continuous_maintenance"] = True
+        if args.bounded_maintenance:
+            options["bounded_maintenance"] = True
+        if args.pace_model:
+            options["pace_model"] = True
+        if args.warm_recent:
+            options["warm_recent"] = True
+        if args.native_lsa:
+            options["native_lsa"] = True
         server = AmosHTTPServer(("127.0.0.1", 0), str(path), **options)
         monitor = Amos(path) if args.sample_seconds or args.settle_seconds else None
         samples = []
+        post_policy = {}
+        profile = None
+        checkpoints = {}
+        history_sizes = deque((5000, 25000, 55000, 100000) if args.history_probe else ())
+        if args.trace_policy or args.history_probe:
+            if __package__:
+                from .history_probe import PhaseRecorder, backup, probe
+            else:
+                from history_probe import PhaseRecorder, backup, probe
+            if args.trace_policy:
+                profile = PhaseRecorder(server.policy_worker_amos)
+        windows = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
         settle = {}
         stopped = []
         wire = Counter()
@@ -244,12 +315,20 @@ def run(args):
             client.pooled_writes = False
         if args.full_captures:
             client.compact_captures = False
+        if args.reuse_loaded_project:
+            if not hasattr(client, "reuse_loaded_project"):
+                raise ValueError("requires the paired Jev client with guarded load reuse")
+            client.reuse_loaded_project = True
         if args.repeat_work_read:
             client.reuse_project_snapshot = False
         try:
             if args.write_trace and not hasattr(client, "write_operation"):
                 raise ValueError("stage timing requires an instrumented client")
             writes = ProjectWrites(path, memory, kinds, args)
+            capacity = project_capacity(server.amos, kinds, args.calls)
+            if capacity["pressure_expected"]:
+                print(json.dumps({"warning": "project retention pressure", **capacity}),
+                      file=sys.stderr, flush=True)
         except BaseException:
             client.close()
             server.shutdown()
@@ -257,6 +336,7 @@ def run(args):
             server.server_close()
             raise
         checks = []
+        slot_ms = defaultdict(list)
         trace = WriteTrace(server, client, path) if args.write_trace else None
         timings = defaultdict(list)
         failures = Counter()
@@ -291,6 +371,8 @@ def run(args):
             )
             with context:
                 result = execute(kind, n, scheduled)
+            if args.window_seconds:
+                result[2]["arrival"] = (n / args.rate, started - scheduled)
             if trace:
                 trace.finish(key, kind, scheduled, started, time.monotonic(),
                              time.process_time() - cpu_start, before)
@@ -336,8 +418,10 @@ def run(args):
                         **READ,
                     )
                     assert data["temporal_context"][-1]["atom_ref"] == "prompt"
-                elif kind in {"put", "advance", "save"}:
+                elif kind in {"put", "advance", "save", "lifecycle"}:
                     record["write_check"] = writes.run(kind, n)
+                    if kind != "put" and args.noisy_project:
+                        record["slot_class"] = "busy" if (n // len(kinds)) % 5 else "quiet"
                     data = {}
                 elif kind == "capture":
                     captured = capture(f"capture-{n}")
@@ -453,7 +537,17 @@ def run(args):
         def collect(future):
             kind, seconds, row = future.result()
             timings[kind].append(seconds * 1000)
+            if args.window_seconds:
+                arrival, wait = row.pop("arrival")
+                window = int(arrival // args.window_seconds) * args.window_seconds
+                entry = windows[window][kind]
+                entry["total"].append(seconds * 1000)
+                entry["start_delay"].append(wait * 1000)
+                entry["execution"].append((seconds - wait) * 1000)
             error = row.pop("error", "")
+            slot = row.pop("slot_class", None)
+            if slot:
+                slot_ms[(kind, slot)].append(seconds * 1000)
             if error:
                 failures[f"{kind}.{error}"] += 1
             receipts = row.pop("packets")
@@ -474,6 +568,8 @@ def run(args):
             verified_packets = set()
             with ThreadPoolExecutor(max_workers=args.clients) as pool:
                 start = time.monotonic()
+                if profile:
+                    profile.started = start
                 futures = deque()
                 max_pending = 0
                 for n in range(args.calls):
@@ -489,8 +585,20 @@ def run(args):
                     while futures and futures[0].done():
                         collect(futures.popleft())
                     if args.sample_seconds and scheduled >= next_sample:
+                        sampled_at = time.monotonic()
+                        done = sum(f.done() for f in futures)
+                        active = sum(f.running() for f in futures)
                         sample = sample_maintenance(monitor, server, start)
-                        sample["uncollected"] = len(futures)
+                        sample.update(
+                            uncollected=len(futures), completed_waiting=done, executing=active,
+                            queued=len(futures) - active - done,
+                            sample_delay_ms=round(1000 * (sampled_at - next_sample), 3),
+                        )
+                        if history_sizes and sample["revision"] >= history_sizes[0]:
+                            size = history_sizes.popleft()
+                            checkpoint = path.parent / f"checkpoint-{size}.db"
+                            backup(monitor.store, checkpoint)
+                            checkpoints[size] = checkpoint
                         sample["failures"] = sum(failures.values())
                         sample["wal_bytes"] = peak_wal
                         unique = packets - verified_packets
@@ -498,6 +606,7 @@ def run(args):
                             monitor.store.get_packet_feedback_receipt(p) is None for p in unique
                         )
                         verified_packets.update(unique)
+                        sample["sampling_ms"] = round(1000 * (time.monotonic() - sampled_at), 3)
                         samples.append(sample)
                         next_sample += args.sample_seconds
                         print(json.dumps(sample, sort_keys=True), file=sys.stderr, flush=True)
@@ -553,6 +662,20 @@ def run(args):
                         "after": last, "caught_up": caught_up(last, cleanup),
                         "seconds": round(last["elapsed_s"] - final["elapsed_s"], 3),
                     }
+                    if args.post_policy_seconds and not stopped:
+                        prior_runs = server.memory_policy_worker.status()["run_count"]
+                        deadline = time.monotonic() + args.post_policy_seconds
+                        while time.monotonic() < deadline:
+                            status = server.memory_policy_worker.status()
+                            if status["run_count"] > prior_runs and not status["running"]:
+                                sample = sample_maintenance(monitor, server, start)
+                                post_policy = {
+                                    "after": sample, "caught_up": caught_up(sample, cleanup),
+                                    "worker": status["last_result"]["status"],
+                                }
+                                if post_policy["caught_up"] and post_policy["worker"] == "completed":
+                                    break
+                            time.sleep(0.2)
         finally:
             if monitor:
                 monitor.close()
@@ -633,6 +756,28 @@ def run(args):
 
             return {
                 "parameters": vars(args),
+                "solver": "native_worker" if args.native_lsa else "python",
+                "capacity_forecast": capacity,
+                "retention": retention_audit(service) if args.trace_policy else None,
+                "fixture_bytes": sum(p.stat().st_size for p in path.parent.glob("*.db*")),
+                "slot_ms": {f"{kind}.{slot}": stats(times) for (kind, slot), times in slot_ms.items()},
+                "project_writes_by_slot": writes.slot_counts,
+                "terminal_heads": dict(service.store.conn.execute(
+                    "SELECT a.lifecycle_state,count(*) FROM amos_memory_heads h "
+                    "JOIN amos_atoms a ON h.head_ref=a.id WHERE h.series_id LIKE 'cycle-%' "
+                    "AND json_extract(a.payload,'$.status')='closed' GROUP BY a.lifecycle_state"
+                )) if "lifecycle" in kinds else {},
+                "post_policy": post_policy,
+                "policy_profile": profile.report() if profile else None,
+                "history": {
+                    size: probe(file, bounded=args.bounded_maintenance, pinned=args.pinned_reader)
+                    for size, file in checkpoints.items()
+                },
+                "windows_ms": {
+                    offset: {kind: {metric: stats(times) for metric, times in measurements.items()}
+                             for kind, measurements in kinds_in_window.items()}
+                    for offset, kinds_in_window in windows.items()
+                },
                 "samples": samples,
                 "stopped": stopped,
                 "automatic_settle": settle,
@@ -699,8 +844,24 @@ if __name__ == "__main__":
     parser.add_argument("--mix", default="", help="comma-separated route names")
     parser.add_argument("--value-bytes", type=int, default=16, help="ASCII bytes per put")
     parser.add_argument("--write-trace", action="store_true")
+    parser.add_argument("--noisy-project", action="store_true",
+                        help="direct four out of five update cycles to one project slot")
+    parser.add_argument("--project-lifetime", type=int, default=12,
+                        help="revisions from start to explicit closure for the lifecycle workload")
     parser.add_argument("--continuous-maintenance", action="store_true")
+    parser.add_argument("--bounded-maintenance", action="store_true")
+    parser.add_argument("--pace-model", action="store_true")
+    parser.add_argument("--warm-recent", action="store_true")
+    parser.add_argument("--native-lsa", action="store_true",
+                        help="diagnostic only, requires a prepared CPython 3.12 package")
     parser.add_argument("--sample-seconds", type=int, default=0)
+    parser.add_argument("--trace-policy", action="store_true")
+    parser.add_argument("--history-probe", action="store_true",
+                        help="diagnostic only, replay isolated copies near 5k, 25k, 55k, 100k")
+    parser.add_argument("--pinned-reader", action="store_true")
+    parser.add_argument("--window-seconds", type=int, default=0)
+    parser.add_argument("--post-policy-seconds", type=int, default=0,
+                        help="wait for another scheduled policy pass after catch-up")
     parser.add_argument("--settle-seconds", type=int, default=0,
                         help="allow automatic catch-up, never run a manual drain")
     parser.add_argument("--stop-on-failure", action="store_true")
@@ -709,13 +870,14 @@ if __name__ == "__main__":
     parser.add_argument("--unpooled-writes", action="store_true")
     parser.add_argument("--full-captures", action="store_true")
     parser.add_argument("--repeat-work-read", action="store_true")
+    parser.add_argument("--reuse-loaded-project", action="store_true")
     parser.add_argument(
-        "--active-limit", type=int, help="stress fixture active record capacity"
+        "--active-limit", type=int, help="private fixture active record capacity"
     )
     parser.add_argument(
         "--hot-limit",
         type=int,
-        help="stress fixture combined active and proposed capacity",
+        help="private fixture combined active and proposed capacity",
     )
     parser.add_argument(
         "--segment-events", type=int, default=64, help="stress fixture journal batch"
@@ -726,6 +888,8 @@ if __name__ == "__main__":
         help="accelerate maintenance on the private fixture",
     )
     args = parser.parse_args()
+    if args.bounded_maintenance or args.pace_model or args.warm_recent or args.native_lsa:
+        args.continuous_maintenance = True
     if min(args.sample_seconds, args.settle_seconds) < 0 or (
         args.stop_on_failure and not args.sample_seconds
     ):
@@ -734,10 +898,16 @@ if __name__ == "__main__":
         limit is not None and limit < 1 for limit in (args.hot_limit, args.active_limit)
     ):
         parser.error("invalid fixture capacity")
-    if not args.stress and (
-        args.hot_limit or args.active_limit or args.segment_events != 64
-    ):
-        parser.error("capacity switches require --stress")
+    if not args.stress and args.segment_events != 64:
+        parser.error("segment override requires --stress")
+    if args.post_policy_seconds < 0 or args.window_seconds < 0 or (
+        args.post_policy_seconds and not args.settle_seconds
+    ) or (args.history_probe and not args.sample_seconds) or (args.pinned_reader and not args.history_probe):
+        parser.error("invalid time window, post-policy wait or history settings")
+    if args.repeat_work_read and args.reuse_loaded_project:
+        parser.error("incompatible project read options")
+    if args.project_lifetime < 2:
+        parser.error("a lifecycle requires at least two revisions")
     if (
         not math.isfinite(args.rate)
         or min(args.atoms, args.calls, args.rate, args.clients) <= 0

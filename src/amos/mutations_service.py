@@ -203,10 +203,8 @@ class MutationService:
             if idempotency_key else None
         )
         op_payload = {"operation": "capture_event", "evidence": evidence}
-        event_json = (
-            '{"evidence":' + canonical_with_payload(evidence, encoded)
-            + ',"operation":"capture_event"}'
-        )
+        evidence_json = canonical_with_payload(evidence, encoded)
+        event_json = '{"evidence":' + evidence_json + ',"operation":"capture_event"}'
         trace_stage("prepared")
         with self.store.transaction() as conn:
             prior = self._idempotency_hit(
@@ -231,9 +229,17 @@ class MutationService:
                 if compact_receipt else
                 {"status": "captured", "evidence": evidence, "event": event}
             )
+            # The full legacy reply embeds the same potentially large evidence
+            # twice. Reuse the canonical bytes already owned by this operation.
+            encoded_response = None
+            if idempotency_key and not compact_receipt and len(encoded) > 512:
+                encoded_response = "".join((
+                    '{"event":', canonical_with_payload(event, event_json),
+                    ',"evidence":', evidence_json, ',"status":"captured"}',
+                ))
             self._record_idempotency(
                 conn, actor, idempotency_key, request_payload, event, response,
-                payload_digest=request_digest,
+                payload_digest=request_digest, encoded_response=encoded_response,
             )
             return response
 

@@ -1,0 +1,324 @@
+"""Differential coverage for opt-in maintenance on private databases."""
+
+import sqlite3
+import subprocess
+from collections import Counter
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+from amos import Amos, journal_fold
+from amos._service_support import MaintenanceWindowRequest, scope_visible
+from amos.schemas import canonical_json
+from amos.workers import ContinuousMaintenance
+
+
+def test_native_solver_is_explicit_and_fails_closed_if_missing(tmp_path, monkeypatch):
+    from amos.cli import _parser
+    from amos.http_api import AmosHTTPServer
+
+    args = _parser().parse_args(["serve"])
+    assert not any((args.native_lsa, args.pace_model, args.warm_recent, args.bounded_maintenance))
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    with pytest.raises(ValueError, match="experimental CPython"):
+        AmosHTTPServer(("127.0.0.1", 0), str(tmp_path / "db"), native_lsa=True)
+    assert not (tmp_path / "db").exists()
+
+
+def test_optional_worker_uses_native_only_in_background(amos, monkeypatch):
+    from amos import index_service
+    from amos.index_service import IndexService
+
+    calls = []
+    def isolated(*, native=False, **inputs):
+        calls.append(native)
+        return IndexService._compute_lsa_vectors(**inputs)
+
+    monkeypatch.setattr(index_service, "_isolated_lsa", isolated)
+    args = dict(rows=[(str(n), f"étude-{i}") for n in range(6) for i in range(20)],
+                graph_version=50, enabled=True, dimensions=5, max_terms=96)
+    index = amos.indexes
+    reference = index._build_lsa_token_vectors(**args, background=True)
+    index.native_lsa = True
+    assert reference == index._build_lsa_token_vectors(**args, background=False)
+    assert reference == index._build_lsa_token_vectors(**args, background=True)
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize("text", [
+    "", "a ab 1", "banana bandana " * 1000, "é τεστ 65 _review_ αβ",
+    "aaaaaaa aaa " * 50 + "aaaaaa aaaaa", "abc abc_xyz xyz_abc abc",
+])
+def test_character_counts_and_vectors_are_exact(text, amos, monkeypatch):
+    from amos import smp
+    counts = Counter(smp.tokens(text))
+    original = lambda counts: Counter(smp.character_ngrams(counts))
+    assert list(smp._character_counts(counts).items()) == list(original(counts).items())
+    actual = amos.smp.encode(text)
+    monkeypatch.setattr(smp, "_character_counts", original)
+    assert amos.smp.encode(text) == actual
+
+
+def test_paced_model_bypasses_delay_on_visibility_and_policy_changes(amos):
+    worker = ContinuousMaintenance(lambda: amos, lambda: {"allowed": True}, pace_model=True)
+    for n in range(5):
+        add(amos, f"seed{n}")
+    assert worker._step("model", amos)[1] == 1
+    add(amos, "extra")
+    assert worker._step("model", amos) == ("coalesced", 0)
+    amos.delete_atom("extra", reason="withdrawn")
+    assert worker._step("model", amos)[1] == 1
+    amos.configure_memory_policy(maintenance={"lsa_dimensions": 4})
+    assert worker._step("model", amos)[1] == 1
+    worker._admission = lambda: {"allowed": False}
+    assert worker._step("model", amos) == ("deferred", 0)
+    worker._admission = lambda: {"allowed": True}
+    worker._max_build = 14
+    worker._model_due = None
+    add(amos, "new")
+    assert worker._step("model", amos)[1] == 1
+    assert worker._step("model", amos)[0] == "unchanged"
+
+
+def test_recent_warmup_reloads_active_versions_and_aborts_on_pressure(amos, monkeypatch):
+    for n in range(4):
+        add(amos, str(n))
+    index = amos.indexes
+    index.rebuild()
+    for key in ("0", "1", "2", "3"):
+        index._atom_search_index(amos.store.get_atom(key))
+    amos.archive_atom("3")
+    amos.delete_atom("0", reason="test")
+    add(amos, "new")
+    index.rebuild()
+    cache = index._vector_model_snapshots
+    assert not cache.recent_ids("wrong-store", 64)
+    assert not index.prime_recent(allowed=lambda: False)
+    assert not index.prime_recent(allowed=lambda: True, budget=0)
+    loaded = []
+    resolve = index._atom_search_index
+    def tracked(atom):
+        loaded.append(atom["id"])
+        return resolve(atom)
+    monkeypatch.setattr(index, "_atom_search_index", tracked)
+    assert index.prime_recent(allowed=lambda: not loaded) == 1
+    loaded.clear()
+    assert index.prime_recent(allowed=lambda: True) == 2
+    assert set(loaded) == {"1", "2"}
+    before = cache.hits
+    resolve(amos.store.get_atom("2"))
+    assert cache.hits > before
+
+
+@pytest.mark.parametrize("value", ["x" * 510, "x" * 511, {"nested": ['"ע\\\n' * 10000]}])
+def test_reused_payload_is_byte_exact_in_full_receipt(amos, value):
+    kwargs = dict(source_type="sample", source_ref="large", payload=value, idempotency_key="large")
+    full = amos.capture_event(**kwargs)
+    encoded = amos.store.conn.execute(
+        "SELECT response_json FROM amos_idempotency WHERE idempotency_key='large'"
+    ).fetchone()[0]
+    assert encoded == canonical_json(full)
+    assert amos.capture_event(**kwargs) == full
+    assert amos.capture_event(**kwargs, compact_receipt=True)["checksum"] == full["event"]["checksum"]
+    assert amos.verify_journal_chain()["status"] == amos.verify_replay()["status"] == "ok"
+
+
+def add(service, key, *, scope=None, payload=None, refs=()):
+    return service.commit_atom({
+        "id": key, "type": "belief", "scope": scope or {},
+        "payload": payload or {"claim": "review " + key}, "evidence_refs": list(refs),
+    })["atom"]
+
+
+def capture(service, key):
+    return service.capture_event(
+        source_type="observation", source_ref=key, payload={"summary": "review " + key}
+    )["evidence"]["evidence_id"]
+
+
+def compact(service, *, incremental=True):
+    return service.store.compact_journal_segment(
+        min_events=1, retain_tail_events=0, incremental=incremental, retain_full_segments=1
+    )
+
+
+def test_capacity_excludes_protected_heads_before_pressure(amos):
+    from benchmarks.project_load import project_capacity
+
+    amos.commit_memory_transaction(
+        atoms=[{"id": "current", "type": "goal",
+                "payload": {"objective": "review", "project_ref": "demo", "revision": 1}}],
+        head_updates=[{"series_kind": "project_work", "series_id": "demo",
+                       "new_head_ref": "current", "expected_head_ref": None,
+                       "expected_head_version": 0}],
+    )
+    mix = ["exact", "transition", "put"]
+    amos.configure_memory_policy(decay={"max_atoms": 3})
+    assert not project_capacity(amos, mix, 4)["pressure_expected"]
+    assert project_capacity(amos, mix, 5)["pressure_expected"]
+    amos.configure_memory_policy(decay={"max_atoms": 1})
+    health = amos.health_memory(run_policy=False)["quality"]
+    assert "active_heads_reach_lifecycle_capacity" in health["warnings"]
+    cleanup = health["pressure_cleanup"]
+    assert cleanup["protected_active_heads"] == 1
+    assert cleanup["remaining_capacity_after_heads"] == cleanup["eligible_policyless_count"] == 0
+
+
+def test_bounded_workset_is_connection_local(tmp_path):
+    path = tmp_path / "memory.db"
+    with closing(Amos(path)) as service, closing(Amos(path)) as worker:
+        worker.store.enable_bounded_maintenance()
+        assert worker.store.workset is not None and worker.store.journal_proofs == {}
+        assert service.store.workset is service.store.journal_proofs is None
+        assert service.store.memory_revision() == worker.store.memory_revision()
+    with closing(Amos(path)) as previous:
+        assert previous.store.workset is previous.store.journal_proofs is None
+
+
+def test_window_and_scope_order_match_full_scan(amos):
+    store = amos.store
+    refs = [capture(amos, str(n)) for n in range(6)]
+    for n in range(12):
+        scope = [{}, {"tenant": "new"}, {"tenant": "other"}][n % 3]
+        add(amos, f"fact-{n}", scope=scope, refs=refs[n % 6:][:1])
+    amos.archive_atom("fact-1")
+    amos.delete_atom("fact-5", reason="removed")
+    amos.commit_memory_transaction(
+        actor="test", idempotency_key="test-edges", edges=[{
+            "source_ref": "fact-3", "target_ref": "fact-0", "relation": "rel:supersedes"
+        }],
+    )
+    # Force timestamp ties, including a referenced evidence record.
+    with store.transaction() as conn:
+        conn.execute("UPDATE amos_evidence SET captured_at='2026-01-01T00:00:00Z'")
+        conn.execute("UPDATE amos_atoms SET updated_at='2026-02-01T00:00:00Z'")
+    request = MaintenanceWindowRequest(atom_types=("belief",))
+    def window(scope):
+        return amos.stewardship._maintenance_evidence_window(
+            scope=scope, domain="generic", max_atoms=3, max_events=5,
+            max_retrieval_outcomes=1, request=request,
+        )
+    scopes = [{}, {"tenant": "new"}, {"tenant": "other"}]
+    expected = [window(scope) for scope in scopes]
+    select = amos.stewardship._select_maintenance_evidence
+    selected = select(scope={}, referenced_evidence={refs[-1]}, limit=3)
+    replacements = amos.graph._active_superseded_refs()
+    evidence_order = amos.store.list_evidence()
+    store.enable_bounded_maintenance()
+    assert amos.store.list_evidence() == evidence_order
+    assert store.workset.replacements() == replacements
+    assert select(scope={}, referenced_evidence={refs[-1]}, limit=3) == selected
+    assert select(scope={}, referenced_evidence=set(), limit=0) == ([], len(refs))
+    for scope, previous in zip(scopes, expected):
+        assert replace(window(scope), generated_at=previous.generated_at) == previous
+        visible = [atom for atom in store.list_atoms_filtered()
+                   if scope_visible(atom["scope"], scope)]
+        visible.sort(key=lambda a: (a["observed_at"] or a["updated_at"], a["id"]), reverse=True)
+        assert store.workset.smp(scope, 2) == (visible[:2], len(visible))
+
+
+def test_reference_plan_retries_after_interleaved_write(amos, monkeypatch):
+    ref = capture(amos, "captured")
+    add(amos, "origin")
+    add(amos, "mixed", refs=[ref, "origin", "unknown"])
+    amos.store.enable_bounded_maintenance()
+    work = amos.store.workset
+    original = work.references
+    def interleaved(*args):
+        plan = original(*args)
+        add(amos, "concurrent")
+        return plan
+    repair = amos.policy._run_reference_contract_repairs
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "references", interleaved)
+        assert repair(scope={}, actor="test", max_repairs=1)["status"] == "stale"
+        assert amos.store.get_atom("mixed")["evidence_refs"] == [ref, "origin", "unknown"]
+    assert repair(scope={}, actor="test", max_repairs=1)["action_count"] == 1
+    repaired = amos.store.get_atom("mixed")
+    assert repaired["evidence_refs"] == [ref]
+    assert repaired["payload"]["source_refs"] == ["origin"]
+    assert repaired["payload"]["unresolved_source_refs"] == ["unknown"]
+    assert not repair(scope={}, actor="test", max_repairs=1)["actions"]
+    assert amos.verify_replay()["status"] == "ok"
+
+
+def test_steward_duplicate_across_cursor_preserves_outside_record(amos):
+    add(amos, "a", payload={"claim": "same"})
+    original = amos.store.get_atom("a")
+    add(amos, "b", payload={"claim": "same"})
+    add(amos, "c", payload={"subject": "start", "predicate": "time", "value": 1})
+    add(amos, "d", payload={"subject": "start", "predicate": "time", "value": 2})
+    amos.store.enable_bounded_maintenance()
+    run = amos.stewardship.run_steward
+    result = run(max_atoms=1, start_after="a")
+    assert result["window"]["next_cursor"] == "b"
+    assert amos.store.get_atom("b")["lifecycle_state"] == "archived"
+    assert amos.store.get_atom("a") == original
+    assert run(max_atoms=1, start_after="b")["actions"]
+    run(max_atoms=1, start_after="b", approved_by="reviewer")
+    for key in ("c", "d"):
+        assert amos.store.get_atom(key)["health_status"] == "contradicted"
+    assert amos.verify_replay()["status"] == "ok"
+
+
+def test_warm_proof_cannot_hide_corrupt_inherited_chunk(amos):
+    amos.store.enable_bounded_maintenance()
+    for n in range(3):
+        add(amos, f"atom-{n}")
+        compact(amos)
+    key = next(iter(amos.store.journal_proofs))
+    with amos.store.transaction() as conn:
+        conn.execute("UPDATE amos_journal_chunks SET payload=X'00' WHERE digest=?", (key,))
+    add(amos, "after")
+    with pytest.raises(ValueError, match="chunk"):
+        compact(amos)
+    assert len(amos.store.list_live_events()) == 1
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_isolated_fold_matches_v2_on_reopen(tmp_path, monkeypatch, overflow):
+    monkeypatch.setattr(journal_fold, "MIN_BYTES", 0)
+    if overflow:
+        def limit(*args, **kwargs):
+            raise subprocess.CalledProcessError(journal_fold.PIPE_OVERFLOW, args, b"partial")
+        monkeypatch.setattr(subprocess, "run", limit)
+    first, second = tmp_path / "plain.db", tmp_path / "worker.db"
+    with closing(Amos(first)) as service:
+        add(service, "étude")
+        add(service, "removed")
+        compact(service)
+        service.delete_atom("removed", reason="test")
+        add(service, "new")
+        with closing(sqlite3.connect(second)) as copy:
+            service.store.conn.backup(copy)
+    digests = []
+    for path, expected in ((first, "full"), (second, "isolated_fold")):
+        with closing(Amos(path)) as service:
+            if path == second:
+                service.store.enable_bounded_maintenance()
+            assert compact(service, incremental=False)["snapshot_build"] == expected
+            digests.append(service.store.conn.execute(
+                "SELECT state_digest FROM amos_journal_snapshots ORDER BY through_graph_version DESC"
+            ).fetchone()[0])
+        with closing(Amos(path)) as reader:
+            assert reader.verify_replay()["status"] == reader.verify_journal_chain()["status"] == "ok"
+            assert "removed" not in reader.store.latest_journal_snapshot()["state"]["atoms"]
+    assert digests[0] == digests[1]
+
+
+def test_fold_failure_does_not_retire_live_events(amos, monkeypatch):
+    add(amos, "first")
+    compact(amos)
+    add(amos, "second")
+    amos.store.enable_bounded_maintenance()
+    monkeypatch.setattr(journal_fold, "MIN_BYTES", 0)
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args, b"partial")
+    with monkeypatch.context() as scope:
+        scope.setattr(subprocess, "run", fail)
+        with pytest.raises(ValueError, match="isolated journal fold failed"):
+            compact(amos, incremental=False)
+    assert len(amos.store.list_live_events()) == 1
+    assert amos.verify_replay()["status"] == "ok"
+    assert compact(amos, incremental=False)["status"] == "completed"

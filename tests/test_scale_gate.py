@@ -3,6 +3,24 @@ from copy import deepcopy
 from benchmarks.check_load import compare, maintenance_problems
 
 
+def test_legacy_lag_and_post_policy_skip_or_archive_are_not_passes():
+    trial = {
+        "parameters": dict(atoms=80, stress=False, post_policy_seconds=110),
+        "samples": [dict(active=80, latent=300, input_age_s=31)],
+        "post_policy": {"caught_up": True, "worker": "skipped",
+                        "after": {"active": 80, "latent": 300, "pending": 0}},
+    }
+    assert "live maintenance lag over 30 seconds" in maintenance_problems(trial)
+    trial["samples"][0]["input_age_s"] = 10
+    assert maintenance_problems(trial)
+    trial["post_policy"]["worker"] = "completed"
+    assert not maintenance_problems(trial)
+    trial["post_policy"]["after"]["active"] = 0
+    assert maintenance_problems(trial)
+    trial["parameters"]["history_probe"] = True
+    assert "history collection is diagnostic only" in maintenance_problems(trial)
+
+
 def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
     baseline = {
         "parameters": dict(
@@ -11,6 +29,7 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
             clients=4,
             mix="exact,capture",
             stress=False,
+            sample_seconds=5, settle_seconds=30, post_policy_seconds=120,
             calls=4000,
             rate=1,
         ),
@@ -25,6 +44,17 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
         "journal": "ok",
         "replay": "ok",
         "elapsed_s": 4000,
+        "seed_lifecycle": {"active": 80},
+        "model": {"pending_term_changes": 0},
+        "samples": [
+            dict(active=80, latent=300, pending=10, input_age_s=5, published=n,
+                 revision=n + 100, compacted=n - 10, queues={"journal": {}}, eligible_age_s=5)
+            for n in range(800)
+        ],
+        "automatic_settle": {"caught_up": True, "seconds": 4,
+                             "after": {"active": 80, "latent": 300, "pending": 0}},
+        "post_policy": {"caught_up": True, "worker": "completed",
+                        "after": {"active": 80, "latent": 300, "pending": 0}},
         "successful_per_s": 1,
         "max_uncollected": 1,
         "latent_tokens": 300,
@@ -37,6 +67,10 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
         row.update(n=20000, p95=4)
     result = compare(baseline, candidate)
     assert result["pair_passed"] and result["p95_speedup"]["capture"] == 10
+    for missing in ("samples", "post_policy", "automatic_settle", "model", "seed_lifecycle"):
+        legacy = {k: v for k, v in baseline.items() if k != missing}
+        report = compare(legacy, candidate)
+        assert not report["pair_passed"] and report["rate_ratio"] is None
     shifted_mix = deepcopy(candidate)
     shifted_mix["milliseconds_including_failures"]["capture"]["n"] -= 1
     shifted_mix["milliseconds_including_failures"]["exact"]["n"] += 1

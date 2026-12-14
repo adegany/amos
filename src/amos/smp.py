@@ -166,7 +166,7 @@ class SemanticMaintenanceProcessor:
             if latent:
                 for index, value in enumerate(latent[: self.dimensions]):
                     vector[index] += self.latent_weight * weight * value
-        for ngram, count in Counter(character_ngrams(token_counts)).items():
+        for ngram, count in _character_counts(token_counts).items():
             slot = _ngram_hash(ngram) % self.dimensions
             vector[slot] += self.char_ngram_weight * (1.0 + math.log(count))
         norm = math.sqrt(sum(value * value for value in vector))
@@ -494,6 +494,20 @@ def atom_text(atom_or_text: Mapping[str, Any] | str) -> str:
 
 def tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9_]+", text.lower())
+
+
+def _character_counts(token_counts: Mapping[str, int]) -> dict[str, int]:
+    """Preserve first-occurrence order without constructing repeated substrings."""
+    counts = {}
+    for token, repeat in token_counts.items():
+        if len(token) < 3:
+            continue
+        padded = f"^{token}$"
+        for size in (3, 4):
+            for index in range(len(padded) - size + 1):
+                key = padded[index:index + size]
+                counts[key] = counts.get(key, 0) + repeat
+    return counts
 
 
 def character_ngrams(token_counts: Mapping[str, int]) -> list[str]:

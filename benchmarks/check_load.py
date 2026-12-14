@@ -17,6 +17,23 @@ def maintenance_problems(trial):
     """Check progress during requests separately from automatic settling."""
     problems = []
     spec = trial["parameters"]
+    if spec.get("history_probe"):
+        problems.append("history collection is diagnostic only")
+    if spec.get("native_lsa") and trial.get("solver") != "native_worker":
+        problems.append("native solver prototype is diagnostic only")
+    if (trial.get("retention") or {}).get("invalid_heads"):
+        problems.append("project head missing or improperly archived")
+    if "lifecycle" in spec.get("mix", "") and spec.get("post_policy_seconds"):
+        closed = trial.get("terminal_heads", {})
+        if not closed.get("archived") or sum(closed.values()) != closed["archived"]:
+            problems.append("terminal heads not confirmed archived after policy")
+    if spec.get("post_policy_seconds"):
+        observed = trial.get("post_policy") or {}
+        after = observed.get("after", {})
+        if (observed.get("worker") != "completed" or not observed.get("caught_up")
+                or after.get("active") != spec["atoms"]
+                or not after.get("latent") or after.get("pending") != 0):
+            problems.append("post-policy retention or catch-up unverified")
     if trial.get("stopped"):
         problems.append("stopped before completion")
     if any(w["errors"] for w in trial.get("continuous", {}).values()):
@@ -25,27 +42,51 @@ def maintenance_problems(trial):
     if any(s["active"] != spec["atoms"] or not s["latent"] or s.get("missing")
            for s in samples):
         problems.append("lost feedback, active seeds or model during traffic")
+    if any((s.get("input_age_s") or 0) > 30 or s.get("eligible_age_s", 0) > 30
+           for s in samples):
+        problems.append("live maintenance lag over 30 seconds")
     if spec.get("continuous_maintenance"):
         if len(samples) < 3 or any(
             s["pending"] is None or not s["queues"] or s["input_age_s"] is None
             for s in samples
         ):
             problems.append("insufficient live maintenance evidence")
-        if any((s["input_age_s"] or 0) > 30 or s.get("eligible_age_s", 0) > 30
-               for s in samples):
-            problems.append("live maintenance lag over 30 seconds")
         if any(s["pending"] for s in samples) and len({s["published"] for s in samples}) < 2:
             problems.append("model did not advance under load")
         if samples and samples[-1]["revision"] > 1024 and not samples[-1]["compacted"]:
             problems.append("journal did not advance under load")
     if spec.get("settle_seconds"):
         result = trial.get("automatic_settle", {})
-        if not result.get("caught_up") or result["seconds"] > 30 or trial.get("manual_drain"):
+        after = result.get("after", {})
+        if (not result.get("caught_up") or result["seconds"] > 30 or trial.get("manual_drain")
+                or (after and (after.get("active") != spec["atoms"] or not after.get("latent")
+                               or after.get("pending") != 0))):
             problems.append("automatic catch-up unverified")
     elif spec["stress"]:
         after = trial["manual_drain"].get("after")
         if not after or any(q["catchup"] or q["capped"] for q in after.values()):
             problems.append("maintenance catch-up unverified")
+    return problems
+
+
+def qualification_problems(trial):
+    """An uninstrumented historical trial can never establish release capacity."""
+    spec = trial["parameters"]
+    problems = maintenance_problems(trial)
+    if not spec.get("settle_seconds") or not trial.get("automatic_settle", {}).get("after"):
+        problems.append("missing automatic settlement evidence")
+    if not spec.get("post_policy_seconds"):
+        problems.append("missing next policy pass")
+    interval = spec.get("sample_seconds", 0)
+    samples = trial.get("samples") or []
+    expected = int((spec["calls"] - 1) / (spec["rate"] * interval)) if interval else 0
+    if (not interval or interval > 5 or len(samples) < max(3, expected)
+            or any(s.get("pending") is None or not s.get("queues")
+                   or s.get("input_age_s") is None or s.get("eligible_age_s") is None
+                   for s in samples)):
+        problems.append("incomplete maintenance samples")
+    if "seed_lifecycle" not in trial or not trial.get("model"):
+        problems.append("missing reopen evidence")
     return problems
 
 
@@ -61,9 +102,15 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
         ("hot_limit", None),
         ("segment_events", 64),
         ("value_bytes", 16),
+        ("noisy_project", False),
+        ("project_lifetime", 12),
         ("write_trace", False),
         ("checkpoint_every", 0),
         ("sample_seconds", 0),
+        ("settle_seconds", 0),
+        ("post_policy_seconds", 0),
+        ("trace_policy", False),
+        ("window_seconds", 0),
     ):
         if old.get(field, default) != new.get(field, default):
             problems.append(f"unmatched {field}")
@@ -87,7 +134,7 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
             problems.append(f"{name} incorrect observations per class")
         expected = sum(
             routes.get(kind, {}).get("n", 0)
-            for kind in ("capture", "transition", "advance", "save", "put", "page")
+            for kind in ("capture", "transition", "advance", "save", "put", "page", "lifecycle")
         )
         if trial.get("commit_checks", 0) != expected:
             problems.append(f"{name} incomplete write verification")
@@ -108,7 +155,7 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
             problems.append(f"{name} lacks latent vectors")
         if trial.get("model") and trial["model"]["pending_term_changes"] != 0:
             problems.append(f"{name} pending model inputs")
-        problems.extend(f"{name} {reason}" for reason in maintenance_problems(trial))
+        problems.extend(f"{name} {reason}" for reason in qualification_problems(trial))
     if baseline["latent_tokens"] != candidate["latent_tokens"]:
         problems.append("different latent counts")
     old_routes = baseline["milliseconds_including_failures"]

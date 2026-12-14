@@ -280,9 +280,22 @@ class AmosHTTPServer(ThreadingHTTPServer):
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
         checkpoint_every: int = 0,
         continuous_maintenance: bool = False,
+        bounded_maintenance: bool = False,
+        pace_model: bool = False,
+        warm_recent: bool = False,
+        native_lsa: bool = False,
     ):
         if type(checkpoint_every) is not int or checkpoint_every < 0:
             raise ValueError("checkpoint_every must be a nonnegative integer")
+        if native_lsa:
+            from importlib.util import find_spec
+            import sys
+
+            if (sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython"
+                    or find_spec("amos._lsa_product") is None):
+                raise ValueError("native LSA requires the experimental CPython 3.12 build")
+        if bounded_maintenance or pace_model or warm_recent or native_lsa:
+            continuous_maintenance = True
         if (checkpoint_every or continuous_maintenance) and str(db_path) == ":memory:":
             raise ValueError("maintenance workers require a file-backed database")
         self.db_path = db_path
@@ -337,6 +350,8 @@ class AmosHTTPServer(ThreadingHTTPServer):
         self.ready_lock = threading.Lock()
         self.maintenance_amos = new_amos()
         self.policy_worker_amos = new_amos()
+        if bounded_maintenance:
+            self.policy_worker_amos.store.enable_bounded_maintenance()
         self.maintenance_lock = threading.Lock()
         self.maintenance_leases = ExpiringMaintenanceLeaseGate()
         self.memory_policy_worker = BackgroundMemoryPolicyWorker(
@@ -352,7 +367,18 @@ class AmosHTTPServer(ThreadingHTTPServer):
         handler.disable_nagle_algorithm = self.TCP_NODELAY
         super().__init__(server_address, handler)
         if continuous_maintenance:
-            self.continuous = ContinuousMaintenance(new_amos, self.maintenance_leases.admission)
+            def idle():
+                for gate in (self.request_service_pool, self.observation_admission, self.heavy_admission):
+                    status = gate.status()
+                    if status["waiting"] or status["active"]:
+                        return False
+                return True
+
+            self.continuous = ContinuousMaintenance(
+                new_amos, self.maintenance_leases.admission, bounded=bounded_maintenance,
+                pace_model=pace_model, warm_idle=idle if warm_recent else None,
+                native_lsa=native_lsa,
+            )
             self.policy_worker_amos.policy.online_publication = True
             self.continuous.start()
         self.memory_policy_worker.start()
@@ -1778,6 +1804,10 @@ def serve(
     governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
     checkpoint_every: int = 0,
     continuous_maintenance: bool = False,
+    bounded_maintenance: bool = False,
+    pace_model: bool = False,
+    warm_recent: bool = False,
+    native_lsa: bool = False,
 ) -> None:
     server = AmosHTTPServer(
         (host, port),
@@ -1786,6 +1816,8 @@ def serve(
         governance_principals=governance_principals,
         checkpoint_every=checkpoint_every,
         continuous_maintenance=continuous_maintenance,
+        bounded_maintenance=bounded_maintenance,
+        pace_model=pace_model, warm_recent=warm_recent, native_lsa=native_lsa,
     )
     try:
         server.serve_forever()
