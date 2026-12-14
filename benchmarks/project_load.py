@@ -16,11 +16,17 @@ import threading
 import time
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import amos
 from amos import Amos
 from amos.http_api import AmosHTTPServer
+
+if __package__:
+    from .write_workload import ProjectWrites, WriteTrace
+else:
+    from write_workload import ProjectWrites, WriteTrace
 
 SCOPE = {"system": "cogito", "namespace": "load-test"}
 READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
@@ -138,7 +144,7 @@ def run(args):
         if shutil.disk_usage(tmp).free < 2**30:
             raise RuntimeError("Insufficient temporary space")
         kinds = args.mix.split(",") if args.mix else MIX
-        if set(kinds) - {*MIX, "batch", "workspace", "evidence"}:
+        if set(kinds) - {*MIX, "batch", "workspace", "evidence", "advance", "save", "put"}:
             raise ValueError("unknown workload class")
         evidence = seed(
             path,
@@ -150,7 +156,8 @@ def run(args):
             args.segment_events,
             args.hot_limit,
         )
-        server = AmosHTTPServer(("127.0.0.1", 0), str(path))
+        options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
+        server = AmosHTTPServer(("127.0.0.1", 0), str(path), **options)
         wire = Counter()
         wire_lock = threading.Lock()
 
@@ -174,6 +181,24 @@ def run(args):
             amos_checkout=Path(amos.__file__).resolve().parents[2],
         )
         memory = AmosMemory(client, namespace="load-test", agent_id="load-test")
+        if args.unpooled_writes:
+            client.pooled_writes = False
+        if args.full_captures:
+            client.compact_captures = False
+        if args.repeat_work_read:
+            client.reuse_project_snapshot = False
+        try:
+            if args.write_trace and not hasattr(client, "write_operation"):
+                raise ValueError("stage timing requires an instrumented client")
+            writes = ProjectWrites(path, memory, kinds, args)
+        except BaseException:
+            client.close()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            raise
+        checks = []
+        trace = WriteTrace(server, client, path) if args.write_trace else None
         timings = defaultdict(list)
         failures = Counter()
         counts = Counter()
@@ -196,6 +221,23 @@ def run(args):
             delay = scheduled - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
+            started = time.monotonic()
+            remaining = 30 - (started - scheduled)
+            key = f"trial-{n}"
+            before = trace.counters() if trace else None
+            cpu_start = time.process_time()
+            context = (
+                client.write_operation(timeout=max(0, remaining), trace_id=key)
+                if hasattr(client, "write_operation") else nullcontext()
+            )
+            with context:
+                result = execute(kind, n, scheduled)
+            if trace:
+                trace.finish(key, kind, scheduled, started, time.monotonic(),
+                             time.process_time() - cpu_start, before)
+            return result
+
+        def execute(kind, n, scheduled):
             record = {"packets": []}
             try:
                 if time.monotonic() - scheduled >= 30:
@@ -235,6 +277,9 @@ def run(args):
                         **READ,
                     )
                     assert data["temporal_context"][-1]["atom_ref"] == "prompt"
+                elif kind in {"put", "advance", "save"}:
+                    record["write_check"] = writes.run(kind, n)
+                    data = {}
                 elif kind == "capture":
                     captured = capture(f"capture-{n}")
                     assert captured["evidence"]["evidence_id"]
@@ -356,6 +401,9 @@ def run(args):
             counts["feedback_reads"] += len(receipts)
             packets.update(receipts)
             saved = row.pop("commit", None)
+            check = row.pop("write_check", None)
+            if check:
+                checks.append(check)
             if saved:
                 commits[saved[0]] = saved[1]
             counts.update(row)
@@ -395,6 +443,9 @@ def run(args):
             writer = server.amos.store.writer_status()
             cache = server.vector_model_snapshots
         finally:
+            if trace:
+                trace.close()
+            writes.close()
             client.close()
             server.shutdown()
             thread.join()
@@ -429,7 +480,7 @@ def run(args):
                     trigger="benchmark_drain"
                 )["status"]
                 drain["after"] = service.policy._queue_pressure(cleanup, False)
-            invalid = 0
+            invalid = sum(not writes.verify(service.store, check) for check in checks)
             for key, ref in commits.items():
                 record = service.store.get_evidence(ref)
                 saved = service.store.get_idempotency(
@@ -477,7 +528,9 @@ def run(args):
                 "seed_lifecycle": lifecycle,
                 "elapsed_s": elapsed,
                 "wire": wire,
-                "commit_checks": len(commits),
+                "commit_checks": len(commits) + len(checks),
+                "write_trace": trace.summary() if trace else None,
+                "precheckpoints": server.checkpoints.status() if args.checkpoint_every else {},
                 "invalid_commits": invalid,
                 "writer_lanes": writer.get("lane_timing"),
                 "peak_writer_waiters": peak_wait,
@@ -527,6 +580,13 @@ if __name__ == "__main__":
     ).items():
         parser.add_argument("--" + name, type=type(default), default=default)
     parser.add_argument("--mix", default="", help="comma-separated route names")
+    parser.add_argument("--value-bytes", type=int, default=16, help="ASCII bytes per put")
+    parser.add_argument("--write-trace", action="store_true")
+    parser.add_argument("--checkpoint-every", type=int, default=0,
+                        help="experiment with PASSIVE checkpoints every N writer admissions")
+    parser.add_argument("--unpooled-writes", action="store_true")
+    parser.add_argument("--full-captures", action="store_true")
+    parser.add_argument("--repeat-work-read", action="store_true")
     parser.add_argument(
         "--active-limit", type=int, help="stress fixture active record capacity"
     )
@@ -555,7 +615,8 @@ if __name__ == "__main__":
     if (
         not math.isfinite(args.rate)
         or min(args.atoms, args.calls, args.rate, args.clients) <= 0
-        or args.words < 0
+        or args.words < 0 or not 0 <= args.value_bytes <= 16 * 1024**2
+        or args.checkpoint_every < 0
     ):
         parser.error("invalid workload size")
     print(json.dumps(run(args), sort_keys=True))

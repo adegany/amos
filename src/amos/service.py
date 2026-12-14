@@ -206,8 +206,10 @@ class Amos:
         scope: Mapping[str, Any] | None = None,
         access_policy: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
+        compact_receipt: bool = False,
     ) -> dict[str, Any]:
         return self.mutations.capture_event(
+            compact_receipt=compact_receipt,
             source_type=source_type,
             source_ref=source_ref,
             payload=payload,
@@ -404,6 +406,7 @@ class Amos:
         head_updates: Sequence[Mapping[str, Any]] | None = None,
         receipt_refs: Sequence[str] | None = None,
         receipt_source_type: str | None = None,
+        prior_read: Mapping[str, Any] | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -416,6 +419,7 @@ class Amos:
             head_updates=head_updates,
             receipt_refs=receipt_refs,
             receipt_source_type=receipt_source_type,
+            prior_read=prior_read,
             actor=actor,
             scope=scope,
             authorization_context=authorization_context,

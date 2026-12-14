@@ -23,9 +23,11 @@ from .journal_replay import (
     serializable_replay_state,
 )
 from .request_context import (
-    check_deadline, current_stage, remaining_seconds, record_read_effects,
+    check_deadline, current_stage, remaining_seconds, record_read_effects, trace_stage,
 )
-from .schemas import SCHEMA_VERSION, canonical_json, digest, utc_now
+from .schemas import (
+    SCHEMA_VERSION, canonical_json, canonical_with_payload, digest, digest_json, utc_now,
+)
 
 JSON_COLUMNS = {
     "access_policy",
@@ -314,7 +316,9 @@ class SQLiteStore:
             lane or getattr(self._local, "write_lane", "foreground")
         )
         with self._request_connection():
+            trace_stage("writer_queue")
             with self._runtime.writer.acquire(selected_lane):
+                trace_stage("writer_acquired")
                 remaining = remaining_seconds()
                 bounded = remaining is not None and remaining < 5
                 if bounded:
@@ -322,6 +326,7 @@ class SQLiteStore:
                 try:
                     check_deadline("sqlite_begin")
                     self.conn.execute("BEGIN IMMEDIATE")
+                    trace_stage("begun")
                 except sqlite3.OperationalError as exc:
                     if bounded and "locked" in str(exc).lower():
                         raise RequestDeadlineExceeded("sqlite_begin") from exc
@@ -333,7 +338,9 @@ class SQLiteStore:
                 try:
                     check_deadline("sqlite_write_admission")
                     yield self.conn
+                    trace_stage("commit_start")
                     self.conn.commit()
+                    trace_stage("committed")
                 except BaseException:
                     if self.conn.in_transaction:
                         self.conn.rollback()
@@ -476,6 +483,7 @@ class SQLiteStore:
             or int(writer.get("waiting", 0) or 0) > 0
             or (remaining is not None and remaining <= 0.25)
         )
+        trace_stage("feedback_start")
         with self.transaction(lane="read_effect") as conn:
             current_graph_version = self.graph_version()
             for effect_kind, payload in effects:
@@ -495,6 +503,7 @@ class SQLiteStore:
                 self._cache_wire_feedback(
                     conn, payload["packet_id"], graph_version, payload["feedback"]
                 )
+        trace_stage("feedback_done")
 
     def init_schema(self) -> None:
         self.conn.executescript(
@@ -1534,12 +1543,14 @@ class SQLiteStore:
         authorization_context: Mapping[str, Any] | None = None,
         result_status: str = "accepted",
         projection_status: str = "projected",
+        _encoded_payload: str | None = None,
     ) -> dict[str, Any]:
         previous_hash = self._get_meta(conn, "last_event_hash") or "genesis"
         graph_version = int(self._get_meta(conn, "graph_version") or 0) + 1
         occurred_at = utc_now()
         accepted_at = utc_now()
-        payload_digest = digest(payload)
+        encoded = _encoded_payload if _encoded_payload is not None else canonical_json(payload)
+        payload_digest = digest_json(encoded)
         event_id = f"evt_{uuid.uuid4().hex}"
         body = {
             "event_id": event_id,
@@ -1562,7 +1573,7 @@ class SQLiteStore:
             "previous_event_hash": previous_hash,
             "graph_version": graph_version,
         }
-        checksum = digest(body)
+        checksum = digest_json(canonical_with_payload(body, encoded))
         body["checksum"] = checksum
         conn.execute(
             """
@@ -1581,7 +1592,7 @@ class SQLiteStore:
                 SCHEMA_VERSION,
                 actor,
                 canonical_json(target_refs or []),
-                canonical_json(payload),
+                encoded,
                 canonical_json(payload_refs or []),
                 canonical_json(evidence_refs or []),
                 idempotency_key,
@@ -1655,7 +1666,9 @@ class SQLiteStore:
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (actor, key, payload_digest, event_id, canonical_json(response), utc_now(),
-             int(response.get("profile") == "amos.transaction-receipt.v1")),
+             int(response.get("profile") in (
+                 "amos.transaction-receipt.v1", "amos.capture-receipt.v1",
+             ))),
         )
 
     def maintenance_queues(self, *, tail: int, older_than: str, limit: int = 1024):
@@ -1771,7 +1784,8 @@ class SQLiteStore:
         }
 
     def insert_evidence(
-        self, conn: sqlite3.Connection, evidence: Mapping[str, Any], event_id: str
+        self, conn: sqlite3.Connection, evidence: Mapping[str, Any], event_id: str,
+        *, _encoded_payload: str | None = None,
     ) -> None:
         conn.execute(
             """
@@ -1787,7 +1801,8 @@ class SQLiteStore:
                 evidence["schema_version"],
                 evidence["source_type"],
                 evidence["source_ref"],
-                canonical_json(evidence["payload"]),
+                _encoded_payload if _encoded_payload is not None
+                else canonical_json(evidence["payload"]),
                 evidence["captured_at"],
                 evidence["checksum"],
                 canonical_json(evidence["access_policy"]),

@@ -22,13 +22,12 @@ from .errors import (
 )
 from .governance_service import GovernanceService
 from .maintenance import context_compaction_source_digest
-from .request_context import check_deadline
+from .request_context import check_deadline, trace_stage
 from .schemas import (
     CONTEXT_COMPACTION_PROFILE,
     SCHEMA_VERSION,
     canonical_json,
     digest,
-    ensure_jsonable,
     normalize_atom,
     normalize_evidence,
     normalize_scope,
@@ -41,6 +40,8 @@ class ContinuityService:
     """Application-neutral event/head mutation and context compilation."""
 
     TRANSACTION_PROFILE = "amos.memory-transaction.v1"
+    REUSE_SUCCESSOR_INDEX = True
+    COMPACT_NESTED_CAPTURE = True
     WORKSPACE_PROFILE = "amos.cognitive-workspace.v1"
     INTERACTION_PROJECTION_PROFILE = "amos.interaction-projection.v2"
     MEMORY_HEAD_PROFILE = "amos.memory-head.v1"
@@ -442,6 +443,7 @@ class ContinuityService:
                         "receipt_refs": request["receipt_refs"],
                     }
                     result = self._capture_event(
+                        compact_receipt=self.COMPACT_NESTED_CAPTURE,
                         actor=actor,
                         source_type=source_type,
                         source_ref=key + ":receipt",
@@ -497,6 +499,7 @@ class ContinuityService:
         head_updates: Sequence[Mapping[str, Any]] | None = None,
         receipt_refs: Sequence[str] | None = None,
         receipt_source_type: str | None = None,
+        prior_read: Mapping[str, Any] | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -510,6 +513,23 @@ class ContinuityService:
         atom_input = self._sequence(atoms, "atoms")
         edge_input = self._sequence(edges, "edges")
         head_input = self._sequence(head_updates, "head_updates")
+        if prior_read is not None:
+            prior_read = self._mapping(prior_read, "prior_read")
+            if (
+                len(head_input) != 1
+                or not isinstance(head_input[0], Mapping)
+                or head_input[0].get("series_kind") != "project_work"
+                or not head_input[0].get("expected_head_ref")
+            ):
+                raise ValidationError("prior_read requires one existing project head")
+            self._required_text(prior_read.get("target_processor"), "target_processor")
+            fingerprint = self._required_text(prior_read.get("payload_digest"), "payload_digest")
+            if (
+                set(prior_read) != {"target_processor", "payload_digest"}
+                or len(fingerprint) != 64
+                or any(c not in "0123456789abcdef" for c in fingerprint)
+            ):
+                raise ValidationError("invalid prior_read guard")
         receipts = [
             self._required_text(ref, "receipt_ref")
             for ref in self._sequence(receipt_refs, "receipt_refs")
@@ -530,7 +550,14 @@ class ContinuityService:
             request_payload["receipt_source_type"] = self._required_text(
                 receipt_source_type, "receipt_source_type"
             )
-        ensure_jsonable(request_payload)
+        # Pin nested caller data for the entire preparation and retry check.
+        # prior_read guards an optimization, not the identity of the write.
+        request_payload = copy.deepcopy(request_payload)
+        atom_input = request_payload["atoms"]
+        evidence_input = request_payload["evidence"]
+        edge_input = request_payload["edges"]
+        head_input = request_payload["head_updates"]
+        request_digest = digest(request_payload)
         self._mark_foreground_activity(actor)
 
         def prepare_atoms():
@@ -539,6 +566,7 @@ class ContinuityService:
                 for item in atom_input
             ]
 
+        trace_stage("prepare")
         with self.store.read_snapshot() as conn:
             prior = self._prior_transaction(
                 conn, actor, idempotency_key, request_payload
@@ -551,6 +579,7 @@ class ContinuityService:
                 self._scoped_evidence(item, transaction_scope)
                 for item in evidence_input
             ]
+        trace_stage("prepared")
 
         with self.store.transaction() as conn:
             prior = self._prior_transaction(
@@ -665,6 +694,20 @@ class ContinuityService:
                     raise CASConflict(
                         f"indexed memory head is missing canonical atom: {prior_ref}"
                     )
+                if prior_read is not None:
+                    # Reuse the row we just read under the CAS. Apply exactly
+                    # the normal visibility checks and persist the same packet
+                    # membership in this transaction, without a second RPC.
+                    batch = self.get_canonical_records(
+                        atom_ids=[prior_ref], heads=[], scope=transaction_scope,
+                        requester=actor, target_processor=prior_read["target_processor"],
+                        payload_only=True, include_archived=True,
+                        include_low_health=True, include_superseded=True,
+                        _pinned_atom=prior_atom,
+                    )
+                    visible = batch["items_by_id"].get(prior_ref)
+                    if not visible or digest(visible["payload"]) != prior_read["payload_digest"]:
+                        raise CASConflict("prior project work changed or is no longer visible")
                 successor = dict(prepared_by_id[successor_ref])
                 successor["supersedes"] = list(
                     dict.fromkeys(
@@ -674,9 +717,12 @@ class ContinuityService:
                         ]
                     )
                 )
-                successor = normalize_atom(
-                    self._attach_search_index(successor), require_id=True
-                )
+                # Only supersession lineage changed. The payload, lifecycle
+                # and encoder inputs are identical. A publication race was
+                # already handled by prepare_atoms() under this writer.
+                if not self.REUSE_SUCCESSOR_INDEX:
+                    successor = self._attach_search_index(successor)
+                successor = normalize_atom(successor, require_id=True)
                 prepared_by_id[successor_ref] = successor
                 for index, atom in enumerate(prepared):
                     if atom["id"] == successor_ref:
@@ -854,6 +900,7 @@ class ContinuityService:
                 self.store.put_memory_head(conn, committed)
                 committed_heads.append(committed)
             self.store.retire_packet_cache(conn)
+            trace_stage("projected")
             response = {
                 "status": "committed",
                 "profile": self.TRANSACTION_PROFILE,
@@ -886,6 +933,7 @@ class ContinuityService:
                     "receipt_refs": receipts,
                 }
                 captured = self._capture_event(
+                    compact_receipt=self.COMPACT_NESTED_CAPTURE,
                     source_type=receipt_source_type,
                     source_ref=idempotency_key + ":receipt",
                     actor=actor,
@@ -903,7 +951,8 @@ class ContinuityService:
                     "receipt_id": captured["evidence"]["evidence_id"],
                 }
             self._record_idempotency(
-                conn, actor, idempotency_key, request_payload, event, response
+                conn, actor, idempotency_key, request_payload, event, response,
+                payload_digest=request_digest,
             )
             return response
 
@@ -2324,6 +2373,7 @@ class ContinuityService:
         include_superseded: bool = False,
         payload_only: bool = False,
         _batch_bytes: int | None = None,
+        _pinned_atom: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read a bounded coherent set of exact atoms and canonical heads.
 
@@ -2413,7 +2463,11 @@ class ContinuityService:
             check_deadline("canonical_batch")
             if atom_id in atoms_by_id:
                 return atoms_by_id[atom_id], None
-            atom = self.store.get_atom(atom_id)
+            atom = (
+                _pinned_atom
+                if _pinned_atom is not None and _pinned_atom["id"] == atom_id
+                else self.store.get_atom(atom_id)
+            )
             if atom is None:
                 return None, "not_found"
             if atom.get("deleted"):

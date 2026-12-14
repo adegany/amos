@@ -1,5 +1,7 @@
 """MutationService implementation for the AMOS service facade."""
 
+from copy import deepcopy
+
 from ._service_support import (
     Any,
     CASConflict,
@@ -9,12 +11,15 @@ from ._service_support import (
     _structured_ref_list,
     digest,
     normalize_atom,
-    normalize_evidence,
     stable_id,
     utc_now,
 )
 from .governance_service import GovernanceService
-from .schemas import CONSTITUTIONAL_ATOM_TYPES, GOVERNANCE_PAYLOAD_FIELDS
+from .request_context import trace_stage
+from .schemas import (
+    CONSTITUTIONAL_ATOM_TYPES, GOVERNANCE_PAYLOAD_FIELDS,
+    canonical_with_payload, digest_json, prepare_evidence,
+)
 
 
 PROCESS_PROVENANCE_ATOM_TYPES = frozenset({
@@ -30,6 +35,8 @@ PROCESS_PROVENANCE_ATOM_TYPES = frozenset({
 
 
 class MutationService:
+    CAPTURE_RECEIPT = "amos.capture-receipt.v1"
+
     def __init__(self, store: Any, access: Any, indexes: Any, graph: Any):
         self.store = store
         self._mark_foreground_activity = access._mark_foreground_activity
@@ -124,6 +131,42 @@ class MutationService:
                 "ratify_proposal"
             )
 
+    @classmethod
+    def _capture_receipt(cls, event, evidence_id):
+        return {
+            "profile": cls.CAPTURE_RECEIPT,
+            "status": "captured",
+            "event_id": event["event_id"],
+            "checksum": event["checksum"],
+            "revision": {
+                "graph_version": event["graph_version"],
+                "journal_head": event["checksum"],
+            },
+            "evidence": {"evidence_id": evidence_id},
+            "evidence_refs": [evidence_id],
+        }
+
+    def _capture_retry(self, prior, compact):
+        # Format is a projection of the same committed operation. Never
+        # re-issue the write to change formats, even after journal pruning.
+        small = prior.get("profile") == self.CAPTURE_RECEIPT
+        if compact == small:
+            return prior
+        event = prior.get("event") or self.store.get_event(prior["event_id"])
+        if not event or event.get("event_type") != "evidence_captured":
+            raise ValidationError("capture retry event unavailable")
+        refs = prior.get("evidence_refs") or event.get("evidence_refs")
+        if not refs or len(refs) != 1:
+            raise ValidationError("capture retry missing canonical evidence")
+        if compact:
+            return self._capture_receipt(event, refs[0])
+        if event.get("storage_compacted"):
+            return {**prior, "status": "compacted", "storage_compacted": True}
+        evidence = event["payload"]["evidence"]
+        if evidence["evidence_id"] != refs[0] or event["checksum"] != prior["checksum"]:
+            raise ValidationError("capture retry does not match journal")
+        return {"status": "captured", "evidence": evidence, "event": event}
+
     def capture_event(
         self,
         *,
@@ -134,42 +177,63 @@ class MutationService:
         scope: Mapping[str, Any] | None = None,
         access_policy: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
+        compact_receipt: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(compact_receipt, bool):
+            raise ValidationError("compact_receipt must be a boolean")
+        if scope is not None and not isinstance(scope, Mapping):
+            raise ValidationError("scope must be an object")
+        if access_policy is not None and not isinstance(access_policy, Mapping):
+            raise ValidationError("access_policy must be an object")
         self._mark_foreground_activity(actor)
-        request_payload = {
+        # Own the whole input before waiting for the writer. Both digests
+        # and persisted bytes must describe exactly this snapshot.
+        trace_stage("prepare")
+        request_payload = deepcopy({
             "operation": "capture_event",
             "source_type": source_type,
             "source_ref": source_ref,
             "payload": payload,
             "scope": dict(scope or {}),
             "access_policy": dict(access_policy or {}),
-        }
+        })
+        evidence, encoded = prepare_evidence(request_payload)
+        request_digest = (
+            digest_json(canonical_with_payload(request_payload, encoded))
+            if idempotency_key else None
+        )
+        op_payload = {"operation": "capture_event", "evidence": evidence}
+        event_json = (
+            '{"evidence":' + canonical_with_payload(evidence, encoded)
+            + ',"operation":"capture_event"}'
+        )
+        trace_stage("prepared")
         with self.store.transaction() as conn:
-            prior = self._idempotency_hit(conn, actor, idempotency_key, request_payload)
-            if prior is not None:
-                return prior
-            evidence = normalize_evidence(
-                {
-                    "source_type": source_type,
-                    "source_ref": source_ref,
-                    "payload": payload,
-                    "scope": scope or {},
-                    "access_policy": access_policy,
-                }
+            prior = self._idempotency_hit(
+                conn, actor, idempotency_key, request_payload, payload_digest=request_digest
             )
-            op_payload = {"operation": "capture_event", "evidence": evidence}
+            if prior is not None:
+                return self._capture_retry(prior, compact_receipt)
             event = self.store.append_event(
                 conn,
                 event_type="evidence_captured",
                 actor=actor,
                 payload=op_payload,
+                _encoded_payload=event_json,
                 evidence_refs=[evidence["evidence_id"]],
                 idempotency_key=idempotency_key,
             )
-            self.store.insert_evidence(conn, evidence, event["event_id"])
-            response = {"status": "captured", "evidence": evidence, "event": event}
+            self.store.insert_evidence(
+                conn, evidence, event["event_id"], _encoded_payload=encoded
+            )
+            response = (
+                self._capture_receipt(event, evidence["evidence_id"])
+                if compact_receipt else
+                {"status": "captured", "evidence": evidence, "event": event}
+            )
             self._record_idempotency(
-                conn, actor, idempotency_key, request_payload, event, response
+                conn, actor, idempotency_key, request_payload, event, response,
+                payload_digest=request_digest,
             )
             return response
 

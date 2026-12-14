@@ -54,7 +54,8 @@
         ],
         "properties": {
           "series_kind": {
-            "enum": ["discourse_thread", "interaction_stream"]
+            "enum": ["discourse_thread", "interaction_stream", "project_work", "goal_work",
+                     "assessment_qualification", "authority_record"]
           },
           "series_id": { "type": "string", "minLength": 1 },
           "new_head_ref": { "type": "string", "minLength": 1 },
@@ -64,12 +65,26 @@
         "additionalProperties": false
       }
     },
+    "receipt_source_type": { "type": "string", "minLength": 1 },
+    "prior_read": {
+      "type": "object",
+      "required": ["target_processor", "payload_digest"],
+      "properties": {
+        "target_processor": { "type": "string", "minLength": 1 },
+        "payload_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
     "receipt_refs": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
       "uniqueItems": true
     },
     "authorization_context": { "type": "object" }
+  },
+  "dependentRequired": {
+    "receipt_source_type": ["idempotency_key"],
+    "prior_read": ["head_updates"]
   },
   "additionalProperties": false
 }

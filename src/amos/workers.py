@@ -3,13 +3,68 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any, Mapping, Sequence
 
 from .errors import ValidationError
 from .service import Amos
+
+
+class PassiveCheckpointWorker:
+    """Optional early WAL work on a dedicated connection, never on a request.
+
+    Keep SQLite's automatic checkpoint threshold as a safety net. PASSIVE
+    leaves pinned pages for later. Coalesce work and never retry on a busy
+    loop. A failure stops this optimization and leaves normal WAL handling.
+    """
+
+    def __init__(self, store, interval: int):
+        self.store = store
+        self.interval = interval
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._counts = {"attempts": 0, "incomplete": 0, "errors": 0}
+        self._thread = threading.Thread(
+            name="amos-passive-checkpoint", target=self._run, daemon=True,
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._done.set()
+        self._thread.join()
+
+    def status(self):
+        with self._lock:
+            return {**self._counts, "interval": self.interval, "running": self._thread.is_alive()}
+
+    def _run(self):
+        previous = 0
+        delay = 0.01
+        try:
+            uri = self.store.path.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as conn:
+                conn.execute("PRAGMA synchronous=NORMAL")
+                while not self._done.wait(delay):
+                    timing = self.store.writer_status()["lane_timing"]
+                    count = sum(stats["count"] for stats in timing.values())
+                    if count - previous < self.interval:
+                        delay = min(delay * 2, 0.25)
+                        continue
+                    delay = 0.01
+                    previous = count
+                    busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                    with self._lock:
+                        self._counts["attempts"] += 1
+                        self._counts["incomplete"] += int(bool(busy) or frames != copied)
+        except sqlite3.Error:
+            with self._lock:
+                self._counts["errors"] += 1
 
 
 class ExpiringMaintenanceLeaseGate:

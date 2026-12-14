@@ -115,17 +115,48 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+_CANONICAL_ENCODER = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+)
+
+
 def canonical_json(value: Any) -> str:
+    # The encoder keeps its traversal state local to each encode() call.
+    # Empty reference lists and metadata recur on every journal append.
+    if type(value) is list and not value:
+        return "[]"
+    if type(value) is dict and not value:
+        return "{}"
     try:
-        return json.dumps(
-            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        )
+        return _CANONICAL_ENCODER.encode(value)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"value is not JSON-compatible: {exc}") from exc
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+    return digest_json(canonical_json(value))
+
+
+def digest_json(encoded: str) -> str:
+    """Hash an already canonicalized value, without quoting it again."""
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def canonical_with_payload(record: Mapping[str, Any], encoded: str) -> str:
+    """Canonical internal envelope with its already encoded payload.
+
+    Only called on string-keyed envelopes assembled by AMOS. Split the
+    sorted fields at payload so no user string can act as a placeholder.
+    """
+    # Encoding a tiny record once is cheaper than splitting its envelope.
+    if len(encoded) <= 512 and "payload" in record:
+        return canonical_json(record)
+    left = canonical_json({k: v for k, v in record.items() if k < "payload"})
+    right = canonical_json({k: v for k, v in record.items() if k > "payload"})
+    return "".join((
+        left[:-1], "," if left != "{}" else "", '"payload":', encoded,
+        "," if right != "{}" else "", right[1:],
+    ))
 
 
 def stable_id(prefix: str, value: Any) -> str:
@@ -1356,6 +1387,10 @@ def validate_canonical_graph_metadata(payload: Mapping[str, Any]) -> None:
 
 
 def normalize_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    return prepare_evidence(evidence)[0]
+
+
+def prepare_evidence(evidence: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     data = _expect_mapping(evidence, "evidence")
     source_type = str(data.get("source_type", ""))
     source_ref = str(data.get("source_ref", ""))
@@ -1364,19 +1399,19 @@ def normalize_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
     if not source_ref:
         raise ValidationError("evidence.source_ref is required")
     payload = data.get("payload", {})
-    ensure_jsonable(payload)
+    encoded = canonical_json(payload)
     captured_at = data.get("captured_at") or utc_now()
     scope = normalize_scope(data.get("scope"))
     access_policy = normalize_access_policy(data.get("access_policy"))
-    evidence_id = data.get("evidence_id") or stable_id(
-        "evd",
-        {
-            "source_type": source_type,
-            "source_ref": source_ref,
-            "payload": payload,
-            "captured_at": captured_at,
-            "scope": scope,
-        },
+    identity = {
+        "source_type": source_type,
+        "source_ref": source_ref,
+        "payload": payload,
+        "captured_at": captured_at,
+        "scope": scope,
+    }
+    evidence_id = data.get("evidence_id") or (
+        "evd_" + digest_json(canonical_with_payload(identity, encoded))[:20]
     )
     return {
         "evidence_id": evidence_id,
@@ -1385,10 +1420,10 @@ def normalize_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "source_ref": source_ref,
         "payload": payload,
         "captured_at": captured_at,
-        "checksum": data.get("checksum") or digest(payload),
+        "checksum": data.get("checksum") or digest_json(encoded),
         "scope": scope,
         "access_policy": access_policy,
-    }
+    }, encoded
 
 
 def normalize_relation(relation: str) -> str:

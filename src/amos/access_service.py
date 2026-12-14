@@ -26,13 +26,15 @@ class AccessService:
         actor: str,
         idempotency_key: str | None,
         payload: Mapping[str, Any],
+        *,
+        payload_digest: str | None = None,
     ) -> dict[str, Any] | None:
         if not idempotency_key:
             return None
         existing = self.store.get_idempotency(conn, actor, idempotency_key)
         if existing is None:
             return None
-        if existing["payload_digest"] != digest(payload):
+        if existing["payload_digest"] != (payload_digest or digest(payload)):
             raise IdempotencyConflict(
                 f"idempotency key reused with different payload: {idempotency_key}"
             )
@@ -65,6 +67,8 @@ class AccessService:
         payload: Mapping[str, Any],
         event: Mapping[str, Any],
         response: Mapping[str, Any],
+        *,
+        payload_digest: str | None = None,
     ) -> None:
         if not idempotency_key:
             return
@@ -72,7 +76,7 @@ class AccessService:
             conn,
             actor=actor,
             key=idempotency_key,
-            payload_digest=digest(payload),
+            payload_digest=payload_digest or digest(payload),
             event_id=event["event_id"],
             response=response,
         )

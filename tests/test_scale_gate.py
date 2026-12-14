@@ -34,6 +34,8 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
     for row in candidate["milliseconds_including_failures"].values():
         row.update(n=20000, p95=4)
     assert compare(baseline, candidate)["pair_passed"]
+    missing = dict(candidate, commit_checks=19999)
+    assert "candidate incomplete write verification" in compare(baseline, missing)["issues"]
     shifted = dict(candidate, seed_lifecycle={"active": 60, "archived": 20})
     assert "candidate active fixture changed" in compare(baseline, shifted)["issues"]
     shifted["parameters"] = dict(candidate["parameters"], hot_limit=1024)

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 
-def compare(baseline, candidate, *, minimum_samples=100, minimum_seconds=3600):
+def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
     problems = []
     ratios = {}
     old, new = baseline["parameters"], candidate["parameters"]
@@ -18,6 +18,9 @@ def compare(baseline, candidate, *, minimum_samples=100, minimum_seconds=3600):
         ("active_limit", None),
         ("hot_limit", None),
         ("segment_events", 64),
+        ("value_bytes", 16),
+        ("write_trace", False),
+        ("checkpoint_every", 0),
     ):
         if old.get(field, default) != new.get(field, default):
             problems.append(f"unmatched {field}")
@@ -31,7 +34,15 @@ def compare(baseline, candidate, *, minimum_samples=100, minimum_seconds=3600):
         routes = trial["milliseconds_including_failures"]
         if sum(entry["n"] for entry in routes.values()) != spec["calls"]:
             problems.append(f"{name} missing observations")
-        if trial["failures"] or trial["maintenance_errors"]:
+        if "commit_checks" in trial:
+            expected = sum(
+                routes.get(kind, {}).get("n", 0)
+                for kind in ("capture", "transition", "advance", "save", "put", "page")
+            )
+            if trial["commit_checks"] != expected:
+                problems.append(f"{name} incomplete write verification")
+        if (trial["failures"] or trial["maintenance_errors"]
+                or trial.get("precheckpoints", {}).get("errors")):
             problems.append(f"{name} failed requests or maintenance")
         if trial["invalid_commits"] or trial["missing_receipts"]:
             problems.append(f"{name} missing or invalid receipts")

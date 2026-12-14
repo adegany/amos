@@ -1,0 +1,218 @@
+"""Extra write workloads for project_load. All files live in the private fixture."""
+
+from __future__ import annotations
+
+import gc
+import math
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+
+class ProjectWrites:
+    """Exercise the Jev adapter and complete ProjectRecords saves separately."""
+
+    def __init__(self, path, memory, kinds, args):
+        self.memory = memory
+        self.width = len(kinds)
+        self.words = args.words
+        self.size = args.value_bytes
+        self.locks = [threading.Lock() for _ in range(args.clients)]
+        self.versions = {}
+        self.workflow = None
+        self.records = None
+        if "save" in kinds:
+            from cogito.executive.store import WorkflowStore
+            from cogito.projects.records import ProjectRecords
+
+            self.workflow = WorkflowStore(path.parent / "workflow.db")
+            service = SimpleNamespace(
+                agent=memory.agent_id,
+                now=lambda: datetime.now(timezone.utc),
+                runtime=SimpleNamespace(memory=memory, store=self.workflow),
+            )
+            self.records = service.records = ProjectRecords(service)
+            self.definition = self.records.put(
+                "definition", {"definition": {"mission": {"purpose": "Review evidence"}}}
+            )
+        for kind in ("advance", "save"):
+            if kind not in kinds:
+                continue
+            for i in range(args.clients):
+                project = f"{kind}-{i}"
+                self.versions[project] = 1
+                details = {"summary": "review " * self.words}
+                if kind == "save":
+                    details["project_state"] = {
+                        "project_ref": project, "execution_owner": "autonomous",
+                        "lifecycle": "active", "version": 1, "learning": {},
+                        "runs": {}, "work": {}, "draft_definition_ref": self.definition,
+                    }
+                memory.transition(
+                    "project", project, "Review evidence", "active", [],
+                    project + "-1", {}, work_details=details,
+                )
+
+    def close(self):
+        if self.workflow is not None:
+            self.workflow.close()
+
+    def run(self, kind, n):
+        from cogito.executive.contracts import digest
+
+        if kind == "put":
+            key = f"put-{n}"
+            return "put", key, self.memory.put("load", {"value": "x" * self.size}, key)
+        slot = (n // self.width) % len(self.locks)
+        project = f"{kind}-{slot}"
+        with self.locks[slot]:
+            version = self.versions[project]
+            if kind == "advance":
+                prior = f"{project}-{version}"
+                head = {"head_ref": "goal:jev:" + digest(prior), "head_version": version}
+                key = f"{project}-{version + 1}"
+                ref = self.memory.transition(
+                    "project", project, "Review evidence", "active", [], key, head,
+                    work_details={"summary": "review " * self.words},
+                )
+            else:
+                state, head = self.records.load(project)
+                assert state["version"] == head["head_version"] == version
+                sources = []
+                if version % 5 == 0:
+                    lesson = self.records.put("learning", {
+                        "statement": f"Review {project} evidence at version {version}",
+                        "confidence": 0.7, "actor": "load-test", "status": "adopted",
+                        "scope": "project", "applicability": "Review",
+                        "evidence_refs": [self.definition], "counter_evidence_refs": [],
+                    })
+                    state["learning"]["review"] = lesson
+                    sources.append(lesson)
+                result = self.records.commit(
+                    state, head, actor="load-test", reason="review", source_refs=sources
+                )
+                assert result["version"] == version + 1
+                ref = result["last_receipt_ref"]
+            self.versions[project] += 1
+            return kind, project, version + 1, ref
+
+    def verify(self, store, check):
+        if check[0] == "put":
+            _, key, ref = check
+            row = store.get_evidence(ref)
+            saved = store.get_idempotency(store.conn, "load-test", key)
+            return bool(row and saved and row["event_id"] == saved["event_id"]
+                        and row["source_ref"] == key and row["payload"] == {"value": "x" * self.size})
+        kind, project, version, ref = check
+        rows = store.list_memory_head_history(
+            scope=self.memory.scope, series_kind="project_work",
+            series_id=project, versions=[version],
+        )
+        evidence = store.get_evidence(ref)
+        if not evidence or len(rows) != 1:
+            return False
+        row = rows[0]
+        atom = store.get_atom(row["head_ref"])
+        if not atom or atom["payload"]["revision"] != version:
+            return False
+        payload = evidence["payload"]
+        if kind == "advance":
+            return row["journal_event_id"] == (
+                payload.get("event_id") or payload.get("event", {}).get("event_id")
+            )
+        state = atom["payload"]["work_details"]["project_state"]
+        lesson = state["learning"].get("review")
+        return (state["version"] == payload["version"] == version
+                and state["last_receipt_ref"] == ref
+                and (not lesson or store.get_evidence(lesson) is not None))
+
+
+class WriteTrace:
+    """Join content-free stage timings by logical attempt, including retries."""
+
+    spans = {
+        "client_wait": ("request", "pool_ready"),
+        "body_parse": ("parse_start", "parsed"),
+        "admission": ("parsed", "admitted"),
+        "feedback": ("feedback_start", "feedback_done"),
+        "prepare": ("prepare", "prepared"),
+        "writer_wait": ("writer_queue", "writer_acquired"),
+        "sqlite_begin": ("writer_acquired", "begun"),
+        "writer_work": ("begun", "commit_start"),
+        "commit": ("commit_start", "committed"),
+        "encode": ("encode", "encoded"),
+        "body_delivery": ("headers", "last_byte"),
+        "decode": ("last_byte", "decoded"),
+        "exact_read": ("exact_read", "decoded"),
+    }
+
+    def __init__(self, server, client, db_path):
+        self.events = defaultdict(list)
+        self.rows = defaultdict(list)
+        self.server = server
+        self.client = client
+        self.wal = db_path.with_name(db_path.name + "-wal")
+        self.gc_runs = 0
+        self.lock = threading.Lock()
+        server.write_trace = client.write_trace = self.mark
+        gc.callbacks.append(self.collect)
+
+    def close(self):
+        gc.callbacks.remove(self.collect)
+        self.server.write_trace = self.client.write_trace = None
+
+    def collect(self, phase, info):
+        if phase == "stop":
+            self.gc_runs += 1
+
+    def mark(self, key, stage):
+        if key.startswith("trial-"):
+            with self.lock:
+                self.events[key].append((stage, time.monotonic_ns()))
+
+    def counters(self):
+        # The WAL checkpoint sequence changes on WAL restart. Observational
+        # only, never issue a checkpoint on behalf of the benchmark.
+        try:
+            with self.wal.open("rb") as stream:
+                sequence = stream.read(16)[12:16]
+        except FileNotFoundError:
+            sequence = None
+        return (self.gc_runs, self.server.memory_policy_worker.status()["run_count"], sequence)
+
+    def finish(self, key, kind, scheduled, started, ended, cpu, before):
+        after = self.counters()
+        with self.lock:
+            events = self.events.pop(key, [])
+        times = Counter()
+        pending = {}
+        for stage, timestamp in events:
+            for name, (first, last) in self.spans.items():
+                if stage == first:
+                    pending[name] = timestamp
+                if stage == last and name in pending:
+                    times[name] += timestamp - pending.pop(name)
+        row = {k: round(v / 1e6, 4) for k, v in times.items()}
+        row.update(
+            total=round(1000 * (ended - scheduled), 4),
+            scheduled_wait=round(1000 * (started - scheduled), 4),
+            process_cpu=round(1000 * cpu, 4),
+            requests=sum(stage == "request" for stage, _ in events),
+            gc=after[0] - before[0], policy_ticks=after[1] - before[1],
+            wal_restart=int(before[2] != after[2]),
+        )
+        self.rows[kind].append(row)
+
+    def summary(self):
+        result = {}
+        for kind, rows in self.rows.items():
+            keys = set().union(*rows)
+            result[kind] = {
+                "n": len(rows),
+                "p95": {k: sorted(r.get(k, 0) for r in rows)[math.ceil(len(rows) * 0.95) - 1]
+                        for k in sorted(keys)},
+                "slowest": sorted(rows, key=lambda r: r["total"], reverse=True)[:5],
+            }
+        return result

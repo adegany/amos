@@ -25,10 +25,12 @@ from .errors import (
 )
 from .governance_service import GovernanceService
 from .index_service import VectorModelSnapshotCache
-from .request_context import remaining_seconds, request_context, record_read_effects
+from .request_context import remaining_seconds, request_context, record_read_effects, trace_stage
 from .schemas import CONSTITUTIONAL_ATOM_TYPES
 from .service import Amos
-from .workers import BackgroundMemoryPolicyWorker, ExpiringMaintenanceLeaseGate
+from .workers import (
+    BackgroundMemoryPolicyWorker, ExpiringMaintenanceLeaseGate, PassiveCheckpointWorker,
+)
 
 
 # Exact UI observations use normal scope/access/lifecycle checks, but never
@@ -247,6 +249,11 @@ class AmosHTTPServer(ThreadingHTTPServer):
     MAX_REQUEST_BYTES = 32 * 1024 * 1024
     MAX_RESPONSE_BYTES = 64 * 1024 * 1024
     IO_TIMEOUT = 15.0
+    # Headers and the JSON body are separate writes. Don't hold the body
+    # waiting for a delayed ACK of the headers on persistent connections.
+    TCP_NODELAY = True
+    write_trace = None
+    CLOSE_AFTER_PATHS: frozenset[str] = frozenset()
     request_queue_size = 64
     REQUEST_SERVICE_COUNT = 4
     HEAVY_REQUEST_CAPACITY = 2
@@ -270,7 +277,12 @@ class AmosHTTPServer(ThreadingHTTPServer):
         *,
         maintenance_processor_paths: list[str] | None = None,
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
+        checkpoint_every: int = 0,
     ):
+        if type(checkpoint_every) is not int or checkpoint_every < 0:
+            raise ValueError("checkpoint_every must be a nonnegative integer")
+        if checkpoint_every and str(db_path) == ":memory:":
+            raise ValueError("early checkpoints require a file-backed database")
         self.db_path = db_path
         self._connections = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.maintenance_processor_paths = list(maintenance_processor_paths or [])
@@ -333,7 +345,13 @@ class AmosHTTPServer(ThreadingHTTPServer):
         self.memory_policy_worker.start()
         self.service_lock = threading.RLock()
         self.closing = False
-        super().__init__(server_address, make_handler())
+        handler = make_handler()
+        handler.disable_nagle_algorithm = self.TCP_NODELAY
+        super().__init__(server_address, handler)
+        self.checkpoints = None
+        if checkpoint_every:
+            self.checkpoints = PassiveCheckpointWorker(self.amos.store, checkpoint_every)
+            self.checkpoints.start()
 
     def process_request(self, request, client_address):
         request.settimeout(self.IO_TIMEOUT)
@@ -547,6 +565,8 @@ class AmosHTTPServer(ThreadingHTTPServer):
         with self.service_lock:
             self.closing = True
         self.memory_policy_worker.stop(timeout=30.0)
+        if self.checkpoints is not None:
+            self.checkpoints.stop()
         with self.inventory_cache_lock:
             inventory_refresh = self.inventory_refresh_thread
         if inventory_refresh is not None and inventory_refresh.is_alive():
@@ -593,6 +613,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             with request_context(
                 deadline_epoch_seconds=deadline,
                 request_id=request_id,
+                trace=self.server.write_trace,
                 record_read_effects=not (
                     method == "POST"
                     and self.path.split("?", 1)[0] in OBSERVATION_PATHS
@@ -606,13 +627,16 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             self.close_connection = True
             self.reusable = False
             try:
+                trace_stage("parse_start")
                 body = self._read_json() if method == "POST" else {}
+                trace_stage("parsed")
                 server = cast(AmosHTTPServer, self.server)
                 self.reusable = (
                     method == "POST"
                     and self.request_version == "HTTP/1.1"
                     and self.headers.get("Connection", "").lower() == "keep-alive"
                     and "Content-Length" in self.headers
+                    and self.path.split("?", 1)[0] not in server.CLOSE_AFTER_PATHS
                 )
                 path = self.path.split("?", 1)[0]
                 remaining = self._request_deadline_remaining()
@@ -841,6 +865,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                             status=HTTPStatus.SERVICE_UNAVAILABLE,
                         )
                         return
+                    trace_stage("admitted")
                     self._dispatch(server, method, body, amos=request_amos)
                 finally:
                     if request_amos is not None:
@@ -988,6 +1013,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     )
                 if path == "/v1/health/capacity":
                     payload = amos.health_capacity()
+                    if server.checkpoints is not None:
+                        payload["early_checkpoints"] = server.checkpoints.status()
                     payload["request_admission"] = {
                         "service_capacity": server.REQUEST_SERVICE_COUNT,
                         "service_available": server.request_service_pool.qsize(),
@@ -1026,6 +1053,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 raise NotImplementedError
 
             if path == "/v1/events:capture":
+                if self.headers.get("X-AMOS-Capture-Receipt") == "amos.capture-receipt.v1":
+                    body["compact_receipt"] = True
                 return self._write_json(amos.capture_event(**body))
             if path == "/v1/refs:classify":
                 request = dict(body)
@@ -1054,7 +1083,10 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                         "'amos.canonical-record-batch.v1'"
                     )
                 request["_batch_bytes"] = min(16 * 1024**2, server.MAX_RESPONSE_BYTES)
-                return self._write_json(amos.get_canonical_records(**request))
+                result = amos.get_canonical_records(**request)
+                if request.get("heads") and request.get("payload_only") and record_read_effects():
+                    result["supports_prior_read"] = True
+                return self._write_json(result)
             if path == "/v1/maintenance-leases:acquire":
                 request = dict(body)
                 profile = request.pop("profile", None)
@@ -1686,6 +1718,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
         def _write_json(
             self, payload: dict[str, Any], *, status: HTTPStatus = HTTPStatus.OK
         ) -> None:
+            trace_stage("encode")
             if not record_read_effects():
                 payload = {**payload, "read_effects_recorded": False,
                            "observation_only": True}
@@ -1693,6 +1726,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
                 "utf-8"
             )
+            trace_stage("encoded")
             if len(raw) > server.MAX_RESPONSE_BYTES:
                 status = HTTPStatus.INTERNAL_SERVER_ERROR
                 raw = b'{"status":"error","code":"response_too_large","retryable":false,"error":"Response exceeds byte limit. Reconcile any mutation by key."}'
@@ -1731,12 +1765,14 @@ def serve(
     *,
     maintenance_processor_paths: list[str] | None = None,
     governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
+    checkpoint_every: int = 0,
 ) -> None:
     server = AmosHTTPServer(
         (host, port),
         db_path,
         maintenance_processor_paths=maintenance_processor_paths,
         governance_principals=governance_principals,
+        checkpoint_every=checkpoint_every,
     )
     try:
         server.serve_forever()
