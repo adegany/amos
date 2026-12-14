@@ -1,0 +1,12 @@
+first 1000 p50/p95/p99 ms [3.1868, 8.0108, 16.0538] over 35 ms 0
+advance 1000 p50/p95/p99 ms [45.7207, 56.9655, 58.8642] over 35 ms 1000
+maintenance 0
+reopen ok 4092
+first 1000 p50/p95/p99 ms [3.1973, 8.2814, 15.8757] over 35 ms 0
+advance 1000 p50/p95/p99 ms [45.6955, 56.9975, 59.1338] over 35 ms 1000
+maintenance 0
+reopen ok 4092
+first 1000 p50/p95/p99 ms [3.1706, 13.4957, 16.03] over 35 ms 0
+advance 1000 p50/p95/p99 ms [45.7121, 56.8927, 59.1421] over 35 ms 1000
+maintenance 0
+reopen ok 4092

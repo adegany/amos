@@ -24,13 +24,12 @@ from amos import Amos
 from amos.http_api import AmosHTTPServer
 
 if __package__:
-    from .write_workload import ProjectWrites, WriteTrace
+    from .write_workload import MIX, ProjectWrites, WriteTrace
 else:
-    from write_workload import ProjectWrites, WriteTrace
+    from write_workload import MIX, ProjectWrites, WriteTrace
 
 SCOPE = {"system": "cogito", "namespace": "load-test"}
 READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
-MIX = ("exact", "frame", "packet", "capture", "scoped", "exact", "transition", "page")
 
 
 def seed(

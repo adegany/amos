@@ -20,6 +20,7 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
         "failures": {},
         "maintenance_errors": 0,
         "invalid_commits": 0,
+        "commit_checks": 2000,
         "missing_receipts": 0,
         "journal": "ok",
         "replay": "ok",
@@ -31,9 +32,21 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
     candidate = deepcopy(baseline)
     candidate["parameters"].update(calls=40000, rate=10)
     candidate["successful_per_s"] = 10
+    candidate["commit_checks"] = 20000
     for row in candidate["milliseconds_including_failures"].values():
         row.update(n=20000, p95=4)
-    assert compare(baseline, candidate)["pair_passed"]
+    result = compare(baseline, candidate)
+    assert result["pair_passed"] and result["p95_speedup"]["capture"] == 10
+    shifted_mix = deepcopy(candidate)
+    shifted_mix["milliseconds_including_failures"]["capture"]["n"] -= 1
+    shifted_mix["milliseconds_including_failures"]["exact"]["n"] += 1
+    shifted_mix["commit_checks"] -= 1
+    assert "candidate incorrect observations per class" in compare(baseline, shifted_mix)["issues"]
+    unverified = {k: v for k, v in candidate.items() if k != "commit_checks"}
+    assert "candidate incomplete write verification" in compare(baseline, unverified)["issues"]
+    overloaded = compare(dict(baseline, successful_per_s=0.5), candidate)
+    assert not overloaded["pair_passed"]
+    assert overloaded["p95_speedup"] is None and overloaded["rate_ratio"] is None
     missing = dict(candidate, commit_checks=19999)
     assert "candidate incomplete write verification" in compare(baseline, missing)["issues"]
     shifted = dict(candidate, seed_lifecycle={"active": 60, "archived": 20})

@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+MIX = ("exact", "frame", "packet", "capture", "scoped", "exact", "transition", "page")
+
 
 class ProjectWrites:
     """Exercise the Jev adapter and complete ProjectRecords saves separately."""

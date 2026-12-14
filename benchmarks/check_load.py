@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
+
+if __package__:
+    from .write_workload import MIX
+else:
+    from write_workload import MIX
 
 
 def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
@@ -34,13 +40,20 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
         routes = trial["milliseconds_including_failures"]
         if sum(entry["n"] for entry in routes.values()) != spec["calls"]:
             problems.append(f"{name} missing observations")
-        if "commit_checks" in trial:
-            expected = sum(
-                routes.get(kind, {}).get("n", 0)
-                for kind in ("capture", "transition", "advance", "save", "put", "page")
-            )
-            if trial["commit_checks"] != expected:
-                problems.append(f"{name} incomplete write verification")
+        # Both trials could omit the same slow class despite matching totals.
+        mix = spec["mix"].split(",") if spec["mix"] else MIX
+        cycles, remainder = divmod(spec["calls"], len(mix))
+        scheduled = {kind: cycles * count for kind, count in Counter(mix).items()}
+        for kind in mix[:remainder]:
+            scheduled[kind] += 1
+        if {kind: row["n"] for kind, row in routes.items()} != scheduled:
+            problems.append(f"{name} incorrect observations per class")
+        expected = sum(
+            routes.get(kind, {}).get("n", 0)
+            for kind in ("capture", "transition", "advance", "save", "put", "page")
+        )
+        if trial.get("commit_checks", 0) != expected:
+            problems.append(f"{name} incomplete write verification")
         if (trial["failures"] or trial["maintenance_errors"]
                 or trial.get("precheckpoints", {}).get("errors")):
             problems.append(f"{name} failed requests or maintenance")
@@ -68,10 +81,16 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
     new_routes = candidate["milliseconds_including_failures"]
     if set(old_routes) != set(new_routes):
         problems.append("different route coverage")
+    # A stalled control can manufacture spectacular but meaningless ratios.
+    # Report the reasons it failed qualification without publishing speedups.
+    comparable = not problems and bool(old_routes)
+    if not old_routes:
+        problems.append("empty baseline")
     for route in sorted(old_routes.keys() & new_routes.keys()):
         a, b = old_routes[route], new_routes[route]
         if min(a["n"], b["n"]) < minimum_samples:
             problems.append(f"{route} insufficient samples")
+            comparable = False
         ratios[route] = round(a["p95"] / max(0.001, b["p95"]), 3)
         if 10 * b["p95"] > a["p95"]:
             problems.append(f"{route} p95 missed 10x")
@@ -83,8 +102,10 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
     return {
         "pair_passed": not problems,
         "issues": problems,
-        "p95_speedup": ratios,
-        "rate_ratio": round(candidate["successful_per_s"] / rate, 3) if rate else None,
+        "p95_speedup": ratios if comparable else None,
+        "rate_ratio": (
+            round(candidate["successful_per_s"] / rate, 3) if rate and comparable else None
+        ),
     }
 
 
