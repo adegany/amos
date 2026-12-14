@@ -30,8 +30,14 @@ from .errors import RequestDeadlineExceeded, ValidationError
 
 
 def _isolated_components(matrix, *, count, labels):
-    """Keep CPU-bound maintenance off HTTP threads, using the identical solver."""
-    job = canonical_json({"matrix": matrix, "count": count, "labels": labels})
+    result = _isolated_lsa(matrix=matrix, count=count, labels=labels)
+    return [(value, vector) for value, vector in result]
+
+
+def _isolated_lsa(**inputs):
+    """Compute only from pinned inputs, with no open database or WAL reader."""
+    check_deadline("lsa_cpu")
+    job = json.dumps(inputs, allow_nan=False, separators=(",", ":")).encode()
     check_deadline("lsa_cpu")
     remaining = remaining_seconds()
     try:
@@ -43,7 +49,7 @@ def _isolated_components(matrix, *, count, labels):
                 "-S",
                 str(Path(__file__).with_name("_lsa_worker.py")),
             ],
-            input=job.encode(),
+            input=job,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=300 if remaining is None else min(300, remaining),
@@ -51,7 +57,7 @@ def _isolated_components(matrix, *, count, labels):
         )
     except subprocess.TimeoutExpired as exc:
         raise RequestDeadlineExceeded("lsa_cpu") from exc
-    return [(value, vector) for value, vector in json.loads(result.stdout)]
+    return json.loads(result.stdout)
 
 
 _RETRIEVAL_STOPWORDS = {
@@ -897,6 +903,20 @@ class IndexService:
             }
         if rows is None:
             rows = self.store.token_atom_index_rows(max_terms=max_terms)
+        # Building the dense co-occurrence matrix can occupy the interpreter
+        # for seconds on long documents. Move that work alongside the solver.
+        builder = self._compute_lsa_vectors
+        if background and max_terms >= 96 and len(rows) >= 96:
+            builder = _isolated_lsa
+        return builder(
+            rows=rows, graph_version=graph_version,
+            dimensions=dimensions, max_terms=max_terms,
+        )
+
+    @staticmethod
+    def _compute_lsa_vectors(
+        *, rows: list[tuple[str, str]], graph_version: int, dimensions: int, max_terms: int,
+    ) -> dict[str, Any]:
         if not rows:
             return {
                 "status": "skipped",
@@ -942,8 +962,7 @@ class IndexService:
                     value = left_weight * right_weight
                     matrix[left][right] += value
                     matrix[right][left] += value
-        solver = _isolated_components if background and n_terms >= 96 else _top_symmetric_components
-        components = solver(
+        components = _top_symmetric_components(
             matrix,
             count=min(max(0, int(dimensions)), n_terms),
             labels=terms,

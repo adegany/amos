@@ -44,6 +44,32 @@ def refresh(s, **options):
     )
 
 
+def test_isolated_matrix_and_solver_reproduce_pinned_inputs(amos, monkeypatch):
+    from amos import index_service
+
+    inputs = dict(
+        rows=[(f"document-{n}", f"étude-{i}") for n in range(6)
+              for i in range(101) if (n + i) % 4],
+        graph_version=73, enabled=True, dimensions=4, max_terms=96,
+    )
+    build = amos.indexes._build_lsa_token_vectors
+    expected = build(**inputs)
+    assert expected["term_count"] == 96 and expected["vectors"]
+
+    def unexpected(**kwargs):
+        pytest.fail("background matrix computation ran inside server")
+
+    monkeypatch.setattr(amos.indexes, "_compute_lsa_vectors", unexpected)
+    assert build(background=True, **inputs) == expected
+
+    def timeout(*args, **kwargs):
+        raise index_service.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(index_service.subprocess, "run", timeout)
+    with pytest.raises(index_service.RequestDeadlineExceeded):
+        build(background=True, **inputs)
+
+
 @pytest.mark.parametrize("race", [
     "head", "withdraw_term", "archive", "delete", "restrict", "edit",
     "policy", "competing_publish", "lease",
