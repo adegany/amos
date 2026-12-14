@@ -36,6 +36,8 @@ class ContinuousMaintenance:
         try:
             for name in ("model", "journal", "idempotency"):
                 self._services[name] = factory()
+                if bounded and name == "model":
+                    self._services[name].indexes.group_documents = True
                 if native_lsa and name == "model":
                     self._services[name].indexes.native_lsa = True
                 if bounded and name == "journal":

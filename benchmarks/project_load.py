@@ -84,7 +84,7 @@ def retention_audit(service):
     return {"invalid_heads": invalid + len(heads), "scopes": list(scopes.values())}
 
 
-def sample_maintenance(service, server, start):
+def sample_maintenance(service, server, start, seed_ids):
     """Observe one consistent point in the live store, without requesting work."""
     store = service.store
     with store.read_snapshot():
@@ -119,8 +119,9 @@ def sample_maintenance(service, server, start):
             "live": revision - latest,
             "queues": queues,
             "active": store.conn.execute(
-                "SELECT count(*) FROM amos_atoms WHERE id LIKE 'item-%' "
-                "AND lifecycle_state='active' AND deleted=0"
+                "SELECT count(*) FROM json_each(?) AS ids CROSS JOIN amos_atoms AS a "
+                "ON a.id=ids.value WHERE a.lifecycle_state='active' AND a.deleted=0",
+                (seed_ids,),
             ).fetchone()[0],
         }
     current["workers"] = server.continuous.status() if getattr(server, "continuous", None) else {}
@@ -273,6 +274,7 @@ def run(args):
             options["native_lsa"] = True
         server = AmosHTTPServer(("127.0.0.1", 0), str(path), **options)
         monitor = Amos(path) if args.sample_seconds or args.settle_seconds else None
+        seed_ids = json.dumps([f"item-{n}" for n in range(args.atoms)])
         samples = []
         post_policy = {}
         profile = None
@@ -572,6 +574,7 @@ def run(args):
                     profile.started = start
                 futures = deque()
                 max_pending = 0
+                peak_events = []
                 for n in range(args.calls):
                     scheduled = start + n / args.rate
                     if n % 100 == 0 and (
@@ -588,7 +591,7 @@ def run(args):
                         sampled_at = time.monotonic()
                         done = sum(f.done() for f in futures)
                         active = sum(f.running() for f in futures)
-                        sample = sample_maintenance(monitor, server, start)
+                        sample = sample_maintenance(monitor, server, start, seed_ids)
                         sample.update(
                             uncollected=len(futures), completed_waiting=done, executing=active,
                             queued=len(futures) - active - done,
@@ -639,7 +642,18 @@ def run(args):
                     futures.append(
                         pool.submit(operation, kinds[n % len(kinds)], n, scheduled)
                     )
-                    max_pending = max(max_pending, len(futures))
+                    if len(futures) > max_pending:
+                        max_pending = len(futures)
+                        if len(peak_events) < 32:
+                            peak_events.append({
+                                "depth": max_pending, "scheduled_s": round(n / args.rate, 4),
+                                "delay_ms": round(1000 * (time.monotonic() - scheduled), 3),
+                                "done": sum(f.done() for f in futures),
+                                "running": sum(f.running() for f in futures),
+                                "latest_sample_s": samples[-1]["elapsed_s"] if samples else None,
+                                "workers": server.continuous.status()
+                                if getattr(server, "continuous", None) else {},
+                            })
                     if max_pending > max(args.clients * 2, 30 * args.rate):
                         raise RuntimeError("Pending work exceeds the deadline window")
                 for future in futures:
@@ -649,7 +663,7 @@ def run(args):
             writer = server.amos.store.writer_status()
             cache = server.vector_model_snapshots
             if monitor:
-                final = sample_maintenance(monitor, server, start)
+                final = sample_maintenance(monitor, server, start, seed_ids)
                 samples.append(final)
                 if args.settle_seconds:
                     cleanup = monitor.memory_policy()["storage_cleanup"]
@@ -657,7 +671,7 @@ def run(args):
                     last = final
                     while time.monotonic() < until and not caught_up(last, cleanup):
                         time.sleep(0.2)
-                        last = sample_maintenance(monitor, server, start)
+                        last = sample_maintenance(monitor, server, start, seed_ids)
                     settle = {
                         "after": last, "caught_up": caught_up(last, cleanup),
                         "seconds": round(last["elapsed_s"] - final["elapsed_s"], 3),
@@ -668,7 +682,7 @@ def run(args):
                         while time.monotonic() < deadline:
                             status = server.memory_policy_worker.status()
                             if status["run_count"] > prior_runs and not status["running"]:
-                                sample = sample_maintenance(monitor, server, start)
+                                sample = sample_maintenance(monitor, server, start, seed_ids)
                                 post_policy = {
                                     "after": sample, "caught_up": caught_up(sample, cleanup),
                                     "worker": status["last_result"]["status"],
@@ -807,6 +821,7 @@ def run(args):
                 "model": model,
                 "manual_drain": drain,
                 "max_uncollected": max_pending,
+                "new_queue_peaks": peak_events,
                 "worker_cpu_s": children.ru_utime
                 + children.ru_stime
                 - worker_cpu.ru_utime

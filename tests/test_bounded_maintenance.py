@@ -46,6 +46,29 @@ def test_optional_worker_uses_native_only_in_background(amos, monkeypatch):
     assert calls == [False, True]
 
 
+def test_grouped_document_index_matches_rows_after_changes(amos):
+    from amos.index_service import _isolated_lsa
+
+    db = amos.store
+    for n in range(20):
+        add(amos, f"id-{n:02d}", payload={
+            "claim": " ".join(f"alpha{i}" for i in range(122) if (n + i) % 3)
+        })
+    for phase in range(3):
+        if phase == 1:
+            amos.delete_atom("id-03", reason="withdrawn")
+            amos.archive_atom("id-05")
+        if phase == 2:
+            add(amos, "other", payload={"claim": "étude alpha1 numeric 1 more"})
+        with db.read_snapshot():
+            rows = db.token_atom_index_rows(max_terms=96)
+            grouped = db.token_documents(max_terms=96)
+        assert len(grouped) == len(rows) > 96
+        opts = dict(graph_version=db.graph_version(), dimensions=6, max_terms=96)
+        assert _isolated_lsa(rows=rows, **opts) == _isolated_lsa(rows=grouped, **opts)
+    assert not db.token_documents(max_terms=0)
+
+
 @pytest.mark.parametrize("text", [
     "", "a ab 1", "banana bandana " * 1000, "é τεστ 65 _review_ αβ",
     "aaaaaaa aaa " * 50 + "aaaaaa aaaaa", "abc abc_xyz xyz_abc abc",

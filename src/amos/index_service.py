@@ -28,6 +28,7 @@ from ._service_support import (
 from .request_context import check_deadline, remaining_seconds
 from .schemas import canonical_json, digest
 from .errors import RequestDeadlineExceeded, ValidationError
+from .store import TokenDocuments
 
 
 def _isolated_components(matrix, *, count, labels):
@@ -38,6 +39,9 @@ def _isolated_components(matrix, *, count, labels):
 def _isolated_lsa(*, native=False, **inputs):
     """Compute only from pinned inputs, with no open database or WAL reader."""
     check_deadline("lsa_cpu")
+    if isinstance(inputs.get("rows"), TokenDocuments):
+        rows = inputs.pop("rows")
+        inputs.update(documents=rows.documents, count=rows.count)
     job = json.dumps(inputs, allow_nan=False, separators=(",", ":")).encode()
     check_deadline("lsa_cpu")
     remaining = remaining_seconds()
@@ -201,6 +205,7 @@ def _content_token(token: str) -> bool:
 
 class IndexService:
     native_lsa = False
+    group_documents = False
 
     def __init__(
         self,
@@ -707,11 +712,12 @@ class IndexService:
             dimensions = int(maintenance.get("lsa_dimensions", 32) or 0)
             max_terms = int(maintenance.get("lsa_max_terms", 300) or 300)
             enabled = bool(maintenance.get("rebuild_lsa", True))
-            rows = (
-                self.store.token_atom_index_rows(max_terms=max_terms)
-                if enabled and dimensions > 0
-                else []
-            )
+            rows = []
+            if enabled and dimensions > 0:
+                if online and self.group_documents and max_terms >= 96:
+                    rows = self.store.token_documents(max_terms=max_terms)
+                else:
+                    rows = self.store.token_atom_index_rows(max_terms=max_terms)
             atom_count = self.store.atom_count()
             token_count = self.store.atom_text_index_count()
             edge_count = self.store.edge_count()
@@ -933,7 +939,7 @@ class IndexService:
         enabled: bool,
         dimensions: int,
         max_terms: int,
-        rows: list[tuple[str, str]] | None = None,
+        rows: list[tuple[str, str]] | TokenDocuments | None = None,
         background: bool = False,
     ) -> dict[str, Any]:
         if not enabled or dimensions <= 0:
@@ -958,7 +964,8 @@ class IndexService:
 
     @staticmethod
     def _compute_lsa_vectors(
-        *, rows: list[tuple[str, str]], graph_version: int, dimensions: int, max_terms: int,
+        *, rows: list[tuple[str, str]] | TokenDocuments, graph_version: int,
+        dimensions: int, max_terms: int,
     ) -> dict[str, Any]:
         if not rows:
             return {

@@ -19,5 +19,9 @@ if __name__ == "__main__":
         _service_support._matrix_vector_product = product
 
     inputs = json.load(sys.stdin)
+    if "documents" in inputs:
+        from amos.store import TokenDocuments
+
+        inputs["rows"] = TokenDocuments(inputs.pop("documents"), inputs.pop("count"))
     compute = IndexService._compute_lsa_vectors if "rows" in inputs else _top_symmetric_components
     json.dump(compute(**inputs), sys.stdout, allow_nan=False)

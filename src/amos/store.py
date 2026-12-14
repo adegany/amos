@@ -29,6 +29,23 @@ from .schemas import (
     SCHEMA_VERSION, canonical_json, canonical_with_payload, digest, digest_json, utc_now,
 )
 
+@dataclass(frozen=True)
+class TokenDocuments:
+    """Pinned token lists in atom-id order. The LSA solver only needs membership."""
+
+    documents: list[str]
+    count: int
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        for number, encoded in enumerate(self.documents):
+            document = str(number)
+            for token in json.loads(encoded):
+                yield document, token
+
+
 JSON_COLUMNS = {
     "access_policy",
     "authorization_context",
@@ -2436,6 +2453,22 @@ class SQLiteStore:
             str(row["token"]): int(row["document_frequency"])
             for row in rows
         }
+
+    def token_documents(self, *, max_terms: int) -> TokenDocuments:
+        """Group the exact same top terms without repeating long document IDs."""
+        rows = self.conn.execute("""
+            SELECT json_group_array(token), count(*) FROM amos_atom_text_index
+            WHERE token IN (
+                SELECT token FROM amos_term_counts ORDER BY frequency DESC, token ASC LIMIT ?
+            )
+            GROUP BY atom_id ORDER BY atom_id
+        """, (max(0, int(max_terms)),))
+        documents = []
+        count = 0
+        for encoded, n in rows:
+            documents.append(encoded)
+            count += n
+        return TokenDocuments(documents, count)
 
     def token_atom_index_rows(
         self, *, max_terms: int | None = None
