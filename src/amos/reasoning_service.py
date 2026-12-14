@@ -235,6 +235,7 @@ class ReasoningFrameService:
         frame_id: str,
         revision: Mapping[str, Any],
         page: Mapping[str, Any],
+        allow_evidence_advance: bool = False,
         need: str | None = None,
         purpose: str | None = None,
         depth: str = "focused",
@@ -267,7 +268,12 @@ class ReasoningFrameService:
             self.run_memory_policy(trigger="load_memory_page", scope=request_scope)
 
         current = self.store.memory_revision()
-        if current != expected_revision:
+        revalidate = current != expected_revision
+        if revalidate and not (
+            allow_evidence_advance is True
+            and descriptor.get("source_revision_digest")
+            and self.store.evidence_only_since(expected_revision, current)
+        ):
             raise StaleFrameError(expected_revision, current)
         self._validate_page_descriptor(
             descriptor,
@@ -314,6 +320,25 @@ class ReasoningFrameService:
             if str(edge.get("source_ref")) not in atoms or str(edge.get("target_ref")) not in atoms:
                 continue
             edges[edge_ref] = dict(edge)
+
+        if revalidate:
+            actual = digest(
+                {
+                    "semantic_scope": dict(semantic_scope),
+                    "atoms": [
+                        (ref, atoms[ref].get("version"), atoms[ref].get("updated_at"))
+                        for ref in sorted(atoms)
+                    ],
+                    "edges": [edges[ref] for ref in sorted(edges)],
+                }
+            )
+            if (
+                omissions
+                or len(edges) != len(relationship_refs)
+                or descriptor["source_revision_digest"] != actual
+            ):
+                raise StaleFrameError(expected_revision, current)
+            expected_revision = current
 
         components = self._connected_components(
             atom_refs=sorted(atoms),
@@ -666,9 +691,13 @@ class ReasoningFrameService:
         page_index: list[dict[str, Any]] = []
         omitted_unit_count = 0
         omitted_descriptor_count = 0
+        pressure_mode = self._capacity_pressure_mode()
+        generated_at = utc_now()
 
         def build_frame() -> dict[str, Any]:
             return self._frame_payload(
+                pressure_mode=pressure_mode,
+                generated_at=generated_at,
                 frame_id=frame_id,
                 revision=revision,
                 memory_mode=memory_mode,
@@ -687,19 +716,65 @@ class ReasoningFrameService:
                 item_budget=item_budget,
             )
 
-        if not self._fits_budget(
-            self._finalize_token_estimate(build_frame()),
-            byte_budget=byte_budget,
-            item_budget=item_budget,
-        ):
+        # Once admitted, resident units and descriptors do not shrink until
+        # final repair. Growing metadata can only shorten "false" to "true".
+        # Measure a floor with zero counters and account for commas separately.
+        sizes = {}
+
+        def size(item):
+            identity = id(item)
+            if identity not in sizes:
+                sizes[identity] = (item, self._json_bytes(item))
+            return sizes[identity][1]
+
+        def trial_fits():
+            payload = build_frame()
+            extra = 0
+            for field, entries in (
+                ("units", selected_units),
+                ("page_index", page_index),
+            ):
+                payload[field] = []
+                extra += sum(size(entry) for entry in entries) + max(
+                    0, len(entries) - 1
+                )
+            minimum = self._json_bytes(payload) + extra
+            if minimum > byte_budget:
+                return False
+            # Three byte/token counters and one list counter. A JSON list
+            # cannot contain more items (including descendants) than bytes.
+            if (
+                item_budget is None
+                and minimum + 4 * len(str(byte_budget)) <= byte_budget
+            ):
+                return True
+            payload.update(units=selected_units, page_index=page_index)
+            return self._fits_budget(
+                self._finalize_token_estimate(payload),
+                byte_budget=byte_budget,
+                item_budget=item_budget,
+            )
+
+        if not trial_fits():
             raise ValidationError(
                 "token_or_byte_budget is too small for the reasoning frame envelope"
             )
+        floor = 0
+        resident_shape = None
         for index, (unit, descriptor) in enumerate(zip(units, descriptors)):
+            check_deadline("frame_packing")
+            shape = (
+                len(selected_units),
+                len(page_index),
+                bool(omitted_unit_count),
+                bool(omitted_descriptor_count),
+            )
+            if shape != resident_shape:
+                floor = self._json_bytes(build_frame()) - 1
+                resident_shape = shape
             if unit["unit_id"] in deferred_units:
                 page_index.append(descriptor)
-                if not self._fits_budget(self._finalize_token_estimate(build_frame()),
-                                         byte_budget=byte_budget, item_budget=item_budget):
+                if floor + size(descriptor) > byte_budget or not trial_fits():
                     page_index.pop()
                     omitted_descriptor_count += 1
                 continue
@@ -711,17 +786,21 @@ class ReasoningFrameService:
                 descriptors[index + 1] if index + 1 < len(descriptors) else None
             )
             variants = [unit]
-            compressed = self._compress_unit(unit)
-            summarized = self._reference_unit(compressed)
-            referenced = self._bare_reference_unit(summarized)
-            variants.extend((compressed, summarized, referenced))
+            transforms = (self._compress_unit, self._reference_unit, self._bare_reference_unit)
 
             admitted = False
             reserve_options = (
                 (True, False) if reserve_descriptor is not None else (False,)
             )
             for preserve_next_descriptor in reserve_options:
-                for candidate in variants:
+                for level in range(4):
+                    if level and floor + size(descriptor) > byte_budget:
+                        break
+                    if level == len(variants):
+                        variants.append(transforms[level - 1](variants[-1]))
+                    candidate = variants[level]
+                    if floor + size(candidate) > byte_budget:
+                        continue
                     compression_mode = str(
                         (candidate.get("compression") or {}).get("mode") or "none"
                     )
@@ -749,11 +828,7 @@ class ReasoningFrameService:
                     ):
                         page_index.append(reserve_descriptor)
                         reserved = True
-                    fits = self._fits_budget(
-                        self._finalize_token_estimate(build_frame()),
-                        byte_budget=byte_budget,
-                        item_budget=item_budget,
-                    )
+                    fits = trial_fits()
                     if reserved:
                         page_index.pop()
                     if fits:
@@ -769,11 +844,7 @@ class ReasoningFrameService:
 
             omitted_unit_count += 1
             page_index.append(descriptor)
-            if self._fits_budget(
-                self._finalize_token_estimate(build_frame()),
-                byte_budget=byte_budget,
-                item_budget=item_budget,
-            ):
+            if floor + size(descriptor) <= byte_budget and trial_fits():
                 continue
             page_index.pop()
             omitted_descriptor_count += 1
@@ -913,6 +984,8 @@ class ReasoningFrameService:
     def _frame_payload(
         self,
         *,
+        pressure_mode: str,
+        generated_at: str,
         frame_id: str,
         revision: Mapping[str, Any],
         memory_mode: str,
@@ -1010,7 +1083,7 @@ class ReasoningFrameService:
             "frame_id": frame_id,
             "schema_version": SCHEMA_VERSION,
             "revision": dict(revision),
-            "generated_at": utc_now(),
+            "generated_at": generated_at,
             "memory_mode": memory_mode,
             "request": dict(request),
             "orientation": {
@@ -1125,7 +1198,7 @@ class ReasoningFrameService:
                 ),
                 "pages_exposed_count": len(page_index),
             },
-            "pressure_mode": self._capacity_pressure_mode(),
+            "pressure_mode": pressure_mode,
             "provenance": {
                 "store": getattr(self.store, "backend_name", "unknown"),
                 "journal_head": revision["journal_head"],
@@ -1384,6 +1457,7 @@ class ReasoningFrameService:
         )
         ranked = []
         for atom in candidates:
+            check_deadline("frame_ranking")
             score, matched, components = self.retrieval._rank_atom(
                 atom,
                 cues,

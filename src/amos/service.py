@@ -20,7 +20,8 @@ from .access_service import AccessService
 from .capacity_service import CapacityService
 from .continuity_service import ContinuityService
 from .diagnostics_service import DiagnosticsService
-from .errors import ValidationError
+from .errors import BatchTooLarge, ValidationError
+from .schemas import canonical_json
 from .governance_service import GovernanceService
 from .graph_service import GraphService
 from .index_service import IndexService, VectorModelSnapshotCache
@@ -402,6 +403,7 @@ class Amos:
         edges: Sequence[Mapping[str, Any]] | None = None,
         head_updates: Sequence[Mapping[str, Any]] | None = None,
         receipt_refs: Sequence[str] | None = None,
+        receipt_source_type: str | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -413,6 +415,7 @@ class Amos:
             edges=edges,
             head_updates=head_updates,
             receipt_refs=receipt_refs,
+            receipt_source_type=receipt_source_type,
             actor=actor,
             scope=scope,
             authorization_context=authorization_context,
@@ -532,6 +535,7 @@ class Amos:
         type_filter: Sequence[str] | None = None,
         payload_filter: Mapping[str, Sequence[Any]] | None = None,
         result_payload_filter: Mapping[str, Sequence[Any]] | None = None,
+        compact_if_empty: bool = False,
         attention_context: Mapping[str, Any] | None = None,
         run_policy: bool = True,
     ) -> dict[str, Any]:
@@ -558,6 +562,7 @@ class Amos:
                 type_filter=type_filter,
                 payload_filter=payload_filter,
                 result_payload_filter=result_payload_filter,
+                compact_if_empty=compact_if_empty,
                 attention_context=attention_context,
                 run_policy=run_policy,
                 _policy_already_run=True,
@@ -628,6 +633,7 @@ class Amos:
     def retrieve_evidence_batch(
         self, *, evidence_ids: Sequence[str], scope: Mapping[str, Any] | None = None,
         requester: str = "system", target_processor: str = "reasoner",
+        _batch_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Bounded exact evidence reads with the ordinary per-record controls."""
         if not isinstance(evidence_ids, (list, tuple)) or len(evidence_ids) > 128:
@@ -635,9 +641,22 @@ class Amos:
         if any(not isinstance(ref, str) or not ref.strip() for ref in evidence_ids):
             raise ValidationError("evidence IDs must be nonempty strings")
         with self.store.read_snapshot():
-            packets = [self.retrieval.retrieve_evidence(ref, scope=scope,
-                requester=requester, target_processor=target_processor, run_policy=False)
-                for ref in dict.fromkeys(evidence_ids)]
+            packets = []
+            used = 0
+            for ref in dict.fromkeys(evidence_ids):
+                check_deadline("evidence_batch")
+                packet = self.retrieval.retrieve_evidence(
+                    ref,
+                    scope=scope,
+                    requester=requester,
+                    target_processor=target_processor,
+                    run_policy=False,
+                )
+                if _batch_bytes and len(evidence_ids) > 1:
+                    used += len(canonical_json(packet))
+                    if used > _batch_bytes:
+                        raise BatchTooLarge("Request fewer evidence records")
+                packets.append(packet)
             return {"profile": "amos.exact-evidence-batch.v1", "status": "completed",
                 "graph_version": self.store.graph_version(), "items": packets}
 
@@ -775,9 +794,12 @@ class Amos:
         include_archived: bool = False,
         include_low_health: bool = False,
         include_superseded: bool = False,
+        payload_only: bool = False,
+        _batch_bytes: int | None = None,
     ) -> dict[str, Any]:
         with self.store.read_snapshot():
             return self.continuity.get_canonical_records(
+                payload_only=payload_only, _batch_bytes=_batch_bytes,
                 atom_ids=atom_ids,
                 heads=heads,
                 scope=scope,
@@ -836,6 +858,7 @@ class Amos:
         frame_id: str,
         revision: Mapping[str, Any],
         page: Mapping[str, Any],
+        allow_evidence_advance: bool = False,
         need: str | None = None,
         purpose: str | None = None,
         depth: str = "focused",
@@ -855,6 +878,7 @@ class Amos:
                 frame_id=frame_id,
                 revision=revision,
                 page=page,
+                allow_evidence_advance=allow_evidence_advance,
                 need=need,
                 purpose=purpose,
                 depth=depth,

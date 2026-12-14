@@ -24,16 +24,13 @@ class GraphService:
     def _active_superseded_refs(
         self, refs: Sequence[str] | None = None
     ) -> dict[str, list[str]]:
+        if refs is not None:
+            return self.store.active_replacements(refs)
         active_refs = self.store.active_atom_ids(lifecycle_states=["active"])
         supersession_targets = self.store.active_atom_ids(
             lifecycle_states=["active", "superseded"]
         )
-        scoped_refs = {str(ref) for ref in refs or [] if str(ref)}
-        edges = (
-            self.store.list_edges_for_refs(sorted(scoped_refs))
-            if refs is not None
-            else self.store.list_edges()
-        )
+        edges = self.store.list_edges()
         superseded: dict[str, list[str]] = {}
         for edge in edges:
             if edge.get("lifecycle_state") != "active":

@@ -29,11 +29,10 @@ class AccessService:
     ) -> dict[str, Any] | None:
         if not idempotency_key:
             return None
-        payload_digest = digest(payload)
         existing = self.store.get_idempotency(conn, actor, idempotency_key)
         if existing is None:
             return None
-        if existing["payload_digest"] != payload_digest:
+        if existing["payload_digest"] != digest(payload):
             raise IdempotencyConflict(
                 f"idempotency key reused with different payload: {idempotency_key}"
             )

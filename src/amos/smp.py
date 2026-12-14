@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import lru_cache
 from collections import Counter, defaultdict
 from typing import Any, Mapping, Sequence
 
@@ -16,6 +17,11 @@ from .schemas import (
     normalize_atom,
     stable_id,
 )
+
+@lru_cache(maxsize=32768)
+def _ngram_hash(ngram: str) -> int:
+    return int(digest("char:" + ngram), 16)
+
 
 PROCESSOR_ID = "amos.smp.deterministic"
 PROCESSOR_VERSION = "amos.smp.deterministic.v2"
@@ -73,6 +79,7 @@ class SemanticMaintenanceProcessor:
         self._latent_by_token: dict[str, list[float]] = {}
         self._latent_dimensions = 0
         self._latent_graph_version: int | None = None
+        self._model_fingerprint: str | None = None
 
     def configure_vector_model(
         self,
@@ -82,6 +89,7 @@ class SemanticMaintenanceProcessor:
         graph_version: int | None = None,
         latent_vectors: Mapping[str, Sequence[float]] | None = None,
         latent_dimensions: int = 0,
+        fingerprint: str | None = None,
     ) -> None:
         """Install graph-versioned derived statistics used by encode().
 
@@ -90,6 +98,7 @@ class SemanticMaintenanceProcessor:
         """
 
         document_count = max(0, int(document_count or 0))
+        self._model_fingerprint = fingerprint
         self._idf_document_count = document_count
         self._idf_graph_version = graph_version
         self._idf_by_token = {}
@@ -118,6 +127,7 @@ class SemanticMaintenanceProcessor:
 
     def vector_model_info(self) -> dict[str, Any]:
         return {
+            "fingerprint": self._model_fingerprint,
             "idf_graph_version": self._idf_graph_version,
             "idf_document_count": self._idf_document_count,
             "latent_graph_version": self._latent_graph_version,
@@ -157,7 +167,7 @@ class SemanticMaintenanceProcessor:
                 for index, value in enumerate(latent[: self.dimensions]):
                     vector[index] += self.latent_weight * weight * value
         for ngram, count in Counter(character_ngrams(token_counts)).items():
-            slot = int(digest(f"char:{ngram}"), 16) % self.dimensions
+            slot = _ngram_hash(ngram) % self.dimensions
             vector[slot] += self.char_ngram_weight * (1.0 + math.log(count))
         norm = math.sqrt(sum(value * value for value in vector))
         if norm == 0:
@@ -171,7 +181,8 @@ class SemanticMaintenanceProcessor:
         if not isinstance(vector_model, Mapping):
             return False
         return (
-            vector_model.get("idf_graph_version") == self._idf_graph_version
+            vector_model.get("fingerprint") == self._model_fingerprint
+            and vector_model.get("idf_graph_version") == self._idf_graph_version
             and vector_model.get("latent_graph_version") == self._latent_graph_version
             and int(vector_model.get("latent_dimensions") or 0)
             == self._latent_dimensions

@@ -45,14 +45,14 @@ class CapacityService:
         budget: Mapping[str, Any] | None = None,
     ) -> str:
         budget = dict(budget if budget is not None else self._capacity_budget())
+        hard_limit = int(budget.get("hard_capacity_bytes", 0) or 0)
+        if hard_limit <= 0:
+            return "green"
         if size_bytes is None:
             usage = self.store.storage_usage()
             size_bytes = int(
                 usage.get("used_size_bytes", usage["managed_size_bytes"])
             )
-        hard_limit = int(budget.get("hard_capacity_bytes", 0) or 0)
-        if hard_limit <= 0:
-            return "green"
         ratio = size_bytes / hard_limit
         if ratio >= float(budget.get("critical_ratio", 0.90)):
             return "red"

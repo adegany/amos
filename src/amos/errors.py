@@ -18,6 +18,10 @@ class ValidationError(AmosError):
     """Raised when a memory object violates the AMOS schema contract."""
 
 
+class BatchTooLarge(ValidationError):
+    """A visible exact batch exceeds the transport budget and can be split."""
+
+
 class CognitiveWorkspaceBudgetExceeded(ValidationError):
     """A workspace's non-sheddable projection exceeds the caller's budget."""
 

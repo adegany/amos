@@ -353,8 +353,9 @@ def _top_symmetric_components(
 def _matrix_vector_product(
     matrix: Sequence[Sequence[float]], vector: Sequence[float]
 ) -> list[float]:
+    from operator import mul
     return [
-        sum(row[index] * vector[index] for index in range(len(vector)))
+        sum(map(mul, row, vector))
         for row in matrix
     ]
 

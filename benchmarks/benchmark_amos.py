@@ -171,8 +171,10 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         temp_dir = tempfile.TemporaryDirectory(prefix="amos-bench-")
         db_path = Path(temp_dir.name) / "amos.sqlite3"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists() and not args.keep_db:
-        db_path.unlink()
+    # Exclusive creation also rejects symlinks and concurrent benchmark owners.
+    if any(Path(str(db_path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise FileExistsError("Benchmark requires a new database without sidecars")
+    db_path.touch(mode=0o600, exist_ok=False)
 
     amos = Amos(db_path)
     try:

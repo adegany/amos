@@ -16,6 +16,7 @@ from typing import Any, cast
 from .errors import (
     AccessDenied,
     AmosError,
+    BatchTooLarge,
     CASConflict,
     CognitiveWorkspaceBudgetExceeded,
     RequestDeadlineExceeded,
@@ -242,6 +243,10 @@ class _FairServicePool:
 
 class AmosHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    MAX_CONNECTIONS = 64
+    MAX_REQUEST_BYTES = 32 * 1024 * 1024
+    MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+    IO_TIMEOUT = 15.0
     request_queue_size = 64
     REQUEST_SERVICE_COUNT = 4
     HEAVY_REQUEST_CAPACITY = 2
@@ -267,6 +272,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
     ):
         self.db_path = db_path
+        self._connections = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.maintenance_processor_paths = list(maintenance_processor_paths or [])
         self.governance_principals = {
             str(token): dict(principal)
@@ -328,6 +334,30 @@ class AmosHTTPServer(ThreadingHTTPServer):
         self.service_lock = threading.RLock()
         self.closing = False
         super().__init__(server_address, make_handler())
+
+    def process_request(self, request, client_address):
+        request.settimeout(self.IO_TIMEOUT)
+        if not self._connections.acquire(blocking=False):
+            try:
+                request.settimeout(0.05)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
     def _publish_inventory_cache(self, payload: Mapping[str, Any]) -> float:
         """Publish one immutable operational sample for opt-in UI reads."""
@@ -572,12 +602,18 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 self._handle_with_context(method)
 
         def _handle_with_context(self, method: str) -> None:
-            # A timed-out client must not leave a handler waiting for another
-            # request on a half-closed keep-alive socket.
+            # Keep only explicitly pooled, completely consumed requests alive.
             self.close_connection = True
+            self.reusable = False
             try:
                 body = self._read_json() if method == "POST" else {}
                 server = cast(AmosHTTPServer, self.server)
+                self.reusable = (
+                    method == "POST"
+                    and self.request_version == "HTTP/1.1"
+                    and self.headers.get("Connection", "").lower() == "keep-alive"
+                    and "Content-Length" in self.headers
+                )
                 path = self.path.split("?", 1)[0]
                 remaining = self._request_deadline_remaining()
                 if remaining <= 0:
@@ -858,6 +894,16 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     {"status": "error", "error": str(exc)},
                     status=HTTPStatus.FORBIDDEN,
                 )
+            except BatchTooLarge as exc:
+                self._write_json(
+                    {
+                        "status": "error",
+                        "code": "batch_too_large",
+                        "error": str(exc),
+                        "retryable": False,
+                    },
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
             except CognitiveWorkspaceBudgetExceeded as exc:
                 self._write_json(
                     {
@@ -888,7 +934,10 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 )
             except sqlite3.OperationalError as exc:
                 message = str(exc)
-                if "database is locked" in message.lower() or "database is busy" in message.lower():
+                if (
+                    "database is locked" in message.lower()
+                    or "database is busy" in message.lower()
+                ):
                     self._write_json(
                         {
                             "status": "error",
@@ -1004,6 +1053,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                         "canonical record batch profile must be "
                         "'amos.canonical-record-batch.v1'"
                     )
+                request["_batch_bytes"] = min(16 * 1024**2, server.MAX_RESPONSE_BYTES)
                 return self._write_json(amos.get_canonical_records(**request))
             if path == "/v1/maintenance-leases:acquire":
                 request = dict(body)
@@ -1354,7 +1404,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     packet["policy_schedule"] = policy_schedule
                 return self._write_json(packet)
             if path == "/v1/evidence:batch-get":
-                return self._write_json(amos.retrieve_evidence_batch(**body))
+                request = {**body, "_batch_bytes": min(16 * 1024**2, server.MAX_RESPONSE_BYTES)}
+                return self._write_json(amos.retrieve_evidence_batch(**request))
             if path == "/v1/evidence:get":
                 request = dict(body)
                 evidence_id = request.pop("evidence_id")
@@ -1473,8 +1524,10 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 "run_policy",
             }
             allowed = common | (
-                {"frame_id", "revision", "page"} if page else {"task_context"}
+                {"frame_id", "revision", "page", "allow_evidence_advance"} if page else {"task_context"}
             )
+            if page and not isinstance(body.get("allow_evidence_advance", False), bool):
+                raise ValidationError("allow_evidence_advance must be a boolean")
             required = (
                 {"frame_id", "revision", "page"} if page else {"need", "purpose"}
             )
@@ -1533,11 +1586,37 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             return request
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length)
+            server = cast(AmosHTTPServer, self.server)
+            if (
+                "Transfer-Encoding" in self.headers
+                or len(self.headers.get_all("Content-Length", [])) > 1
+            ):
+                raise ValidationError("ambiguous request length")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError as exc:
+                raise ValidationError("invalid Content-Length") from exc
+            if not 0 <= length <= server.MAX_REQUEST_BYTES:
+                raise ValidationError("request exceeds byte limit")
+            raw = bytearray()
+            while len(raw) < length:
+                remaining = self._request_deadline_remaining()
+                if remaining <= 0:
+                    raise RequestDeadlineExceeded("request_body")
+                self.connection.settimeout(min(server.IO_TIMEOUT, remaining))
+                try:
+                    data = self.rfile.read1(min(length - len(raw), 65536))
+                except TimeoutError as exc:
+                    raise RequestDeadlineExceeded("request_body") from exc
+                if not data:
+                    raise ValidationError("incomplete request body")
+                raw.extend(data)
             if not raw:
                 return {}
-            data = json.loads(raw.decode("utf-8"))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise ValidationError("invalid UTF-8 request") from exc
             if not isinstance(data, dict):
                 raise json.JSONDecodeError("expected JSON object", raw.decode("utf-8"), 0)
             return data
@@ -1549,8 +1628,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     AmosHTTPServer, self.server
                 ).DEFAULT_REQUEST_DEADLINE_SECONDS
             try:
-                return int(raw) / 1000.0
-            except ValueError:
+                return min(time.time() + 600, int(raw) / 1000.0)
+            except (ValueError, OverflowError):
                 return 0.0
 
         def _request_deadline_remaining(self) -> float:
@@ -1610,11 +1689,21 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             if not record_read_effects():
                 payload = {**payload, "read_effects_recorded": False,
                            "observation_only": True}
-            raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+            server = cast(AmosHTTPServer, self.server)
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            if len(raw) > server.MAX_RESPONSE_BYTES:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+                raw = b'{"status":"error","code":"response_too_large","retryable":false,"error":"Response exceeds byte limit. Reconcile any mutation by key."}'
+            self.connection.settimeout(
+                min(server.IO_TIMEOUT, max(0.05, self._request_deadline_remaining()))
+            )
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
+            self.close_connection = not (self.reusable and status == HTTPStatus.OK and not server.closing)
+            self.send_header("Connection", "close" if self.close_connection else "keep-alive")
             request_id = self.headers.get("X-Request-ID")
             if (
                 request_id
@@ -1626,7 +1715,10 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             try:
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+                if not self.close_connection:
+                    self.connection.settimeout(min(5.0, server.IO_TIMEOUT))
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
                 return
 
     return AmosHandler

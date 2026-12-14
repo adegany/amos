@@ -32,6 +32,7 @@ class DiagnosticsService:
         with self.store.read_snapshot():
             graph_version = self.store.graph_version()
             indexes = self.store.list_derived_index_metadata()
+            readiness = self.store.model_readiness()
             by_type = self.store.atom_counts_by("type")
             by_health = self.store.atom_counts_by("health_status")
             by_lifecycle = self.store.atom_counts_by("lifecycle_state")
@@ -46,12 +47,17 @@ class DiagnosticsService:
                 "by_lifecycle": by_lifecycle,
                 "journal_head": self.store.last_event_hash(),
                 "projection_lag": 0,
+                "vector_model": readiness,
                 "index_freshness": {
                     index["index_name"]: {
                         "graph_version": index["graph_version"],
                         "freshness": (
                             index["freshness"]
                             if int(index["graph_version"]) == graph_version
+                            or (
+                                index["index_name"].startswith("semantic_")
+                                and readiness["pending_term_changes"] == 0
+                            )
                             else "stale"
                         ),
                         "rebuilt_at": index["rebuilt_at"],
@@ -516,7 +522,10 @@ class DiagnosticsService:
 
     def replay_graph(self) -> dict[str, Any]:
         with self.store.read_snapshot():
-            return self._replay_graph()
+            result = self._replay_graph()
+            # Preserve the public shape. History is only needed for verification.
+            result.pop("head_history")
+            return result
 
     def _replay_graph(self) -> dict[str, Any]:
         snapshot = self.store.latest_journal_snapshot()
@@ -536,6 +545,7 @@ class DiagnosticsService:
             "atoms": replayed["atoms"],
             "edges": replayed["edges"],
             "heads": replayed["heads"],
+            "head_history": replayed["head_history"],
             "tombstones": replayed["tombstones"],
         }
 
@@ -587,9 +597,25 @@ class DiagnosticsService:
             for key in sorted(set(stored_heads).intersection(replayed_heads))
             if digest(stored_heads[key]) != digest(replayed_heads[key])
         ]
+        history = self.store.replay_history()
+        missing_history = sorted(set(replayed["head_history"]) ^ set(history))
+        mismatched_history = sorted(
+            k
+            for k, row in history.items()
+            if k in replayed["head_history"] and row != replayed["head_history"][k]
+        )
+        tombstones = self.store.replay_tombstones()
+        missing_tombstones = sorted(
+            key
+            for key, row in replayed["tombstones"].items()
+            if row != tombstones.get(row["tombstone_id"])
+        )
         return {
             "status": "ok"
-            if not missing
+            if not missing_history
+            and not mismatched_history
+            and not missing_tombstones
+            and not missing
             and not unexpected
             and not mismatched
             and not missing_edges
@@ -601,6 +627,9 @@ class DiagnosticsService:
             else "failed",
             "graph_version": self.store.graph_version(),
             "missing_in_replay": missing,
+            "head_history_key_differences": missing_history,
+            "mismatched_head_history": mismatched_history,
+            "missing_or_changed_tombstones": missing_tombstones,
             "unexpected_in_replay": unexpected,
             "mismatched_atoms": mismatched,
             "missing_edges_in_replay": missing_edges,

@@ -1,0 +1,561 @@
+"""Open-loop project workload against a private loopback AMOS + local Jev client.
+
+Run the same file with baseline or candidate src directories on PYTHONPATH.
+There is deliberately no path or URL option. Fixtures are always disposable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import resource
+import shutil
+import tempfile
+import threading
+import time
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import amos
+from amos import Amos
+from amos.http_api import AmosHTTPServer
+
+SCOPE = {"system": "cogito", "namespace": "load-test"}
+READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
+MIX = ("exact", "frame", "packet", "capture", "scoped", "exact", "transition", "page")
+
+
+def seed(
+    path,
+    atoms,
+    words,
+    kinds,
+    stress,
+    active_limit=None,
+    segment_events=64,
+    hot_limit=None,
+):
+    service = Amos(path)
+    try:
+        for n in range(atoms):
+            if n % 100 == 0 and shutil.disk_usage(path.parent).free < 2**30:
+                raise RuntimeError("Disk stop limit during seeding")
+            service.commit_atom(
+                {
+                    "type": "belief",
+                    "id": f"item-{n}",
+                    "scope": SCOPE,
+                    "payload": {
+                        "project_ref": f"project-{n % 8}",
+                        "claim": f"Project review evidence report {n} "
+                        + " ".join(
+                            f"observation{(n * 11 + i) % 1201}" for i in range(words)
+                        ),
+                    },
+                }
+            )
+        evidence = []
+        if "evidence" in kinds:
+            for i in range(8):
+                event = service.capture_event(
+                    source_type="test",
+                    source_ref=f"seed-{i}",
+                    payload={"sample": "items " * words},
+                    scope=SCOPE,
+                )
+                evidence.append(event["evidence"]["evidence_id"])
+        if "workspace" in kinds:
+            service.commit_memory_transaction(
+                scope=SCOPE,
+                atoms=[
+                    {
+                        "id": "prompt",
+                        "type": "interaction_event",
+                        "payload": {
+                            "profile": "amos.interaction-event.v1",
+                            "conversation_id": "main",
+                            "sequence": 1,
+                            "actor_ref": "human:participant",
+                            "role": "human",
+                            "content": "Review current project evidence",
+                            "occurred_at": "2026-12-01T00:00:00Z",
+                            "in_reply_to": None,
+                            "visibility": "shared",
+                            "source_ref": "seed",
+                            "thread_refs": [],
+                        },
+                    }
+                ],
+                head_updates=[
+                    {
+                        "series_kind": "interaction_stream",
+                        "series_id": "main",
+                        "new_head_ref": "prompt",
+                        "expected_head_ref": None,
+                        "expected_head_version": 0,
+                    }
+                ],
+            )
+        if stress:
+            decay = {}
+            if hot_limit:
+                decay["max_atoms"] = hot_limit
+                decay["max_proposed_atoms"] = service.memory_policy()["decay"][
+                    "max_proposed_atoms"
+                ]
+            if active_limit:
+                decay["max_active_atoms"] = active_limit
+            service.configure_memory_policy(
+                decay=decay or None,
+                storage_cleanup={
+                    "idle_after_seconds": 0,
+                    "min_interval_seconds": 5,
+                    "compact_idempotency_after_seconds": 5,
+                    "max_idempotency_compactions_per_tick": 64,
+                    "journal_compaction": {
+                        "max_events_per_segment": segment_events,
+                        "min_events_per_segment": 8,
+                        "retain_tail_events": 8,
+                    },
+                },
+            )
+        service.indexes.rebuild()
+        return evidence
+    finally:
+        service.close()
+
+
+def run(args):
+    from cogito.amos import AmosClient, AmosRevisionConflict
+    from cogito.executive.memory import AmosMemory
+
+    if not __debug__:
+        raise ValueError("Benchmark validation requires an interpreter without -O")
+    with tempfile.TemporaryDirectory(prefix="amos-load-") as tmp:
+        path = Path(tmp) / "private.db"
+        if shutil.disk_usage(tmp).free < 2**30:
+            raise RuntimeError("Insufficient temporary space")
+        kinds = args.mix.split(",") if args.mix else MIX
+        if set(kinds) - {*MIX, "batch", "workspace", "evidence"}:
+            raise ValueError("unknown workload class")
+        evidence = seed(
+            path,
+            args.atoms,
+            args.words,
+            kinds,
+            args.stress,
+            args.active_limit,
+            args.segment_events,
+            args.hot_limit,
+        )
+        server = AmosHTTPServer(("127.0.0.1", 0), str(path))
+        wire = Counter()
+        wire_lock = threading.Lock()
+
+        class MeteredHandler(server.RequestHandlerClass):
+            def send_header(self, keyword, value):
+                if keyword == "Content-Length":
+                    with wire_lock:
+                        wire["responses"] += 1
+                        wire["response_bytes"] += int(value)
+                        wire["request_body_bytes"] += int(
+                            self.headers.get("Content-Length", 0)
+                        )
+                return super().send_header(keyword, value)
+
+        server.RequestHandlerClass = MeteredHandler
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = AmosClient(
+            f"http://127.0.0.1:{server.server_port}",
+            timeout=30,
+            amos_checkout=Path(amos.__file__).resolve().parents[2],
+        )
+        memory = AmosMemory(client, namespace="load-test", agent_id="load-test")
+        timings = defaultdict(list)
+        failures = Counter()
+        counts = Counter()
+        packets = set()
+        commits = {}
+        cpu = time.process_time()
+        worker_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
+
+        def capture(key):
+            return client.capture_event(
+                source_type="test",
+                source_ref=key,
+                payload={"value": key},
+                actor="load-test",
+                scope=SCOPE,
+                idempotency_key=key,
+            )
+
+        def operation(kind, n, scheduled):
+            delay = scheduled - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            record = {"packets": []}
+            try:
+                if time.monotonic() - scheduled >= 30:
+                    raise TimeoutError("load generator behind")
+                if kind == "exact":
+                    ref = f"item-{n % args.atoms}"
+                    data = client.retrieve_atom(ref, **READ)
+                    if not data["item"]:
+                        record["error"] = data["omissions"][0]["reason"]
+                    else:
+                        assert data["item"]["atom_ref"] == ref
+                elif kind == "batch":
+                    refs = [f"item-{i}" for i in range(min(args.atoms, 128))]
+                    data = client.get_canonical_records(atom_ids=refs, heads=[], **READ)
+                    if set(data["items_by_id"]) != set(refs):
+                        reasons = {
+                            item["reason"]
+                            for item in data["atoms"]
+                            if item.get("reason")
+                        }
+                        record["error"] = ",".join(sorted(reasons)) or "incomplete"
+                        record["missing_batch_records"] = len(
+                            set(refs) - set(data["items_by_id"])
+                        )
+                elif kind == "evidence":
+                    data = client.retrieve_evidence_batch(evidence, **READ)
+                    assert len(data["items"]) == len(evidence)
+                    assert all(item["status"] == "found" for item in data["items"])
+                    record["packets"].extend(
+                        item["packet_id"] for item in data["items"]
+                    )
+                elif kind == "workspace":
+                    data = client.compile_cognitive_workspace(
+                        current_event_ref="prompt",
+                        conversation_id="main",
+                        token_or_byte_budget={"bytes": 48000},
+                        **READ,
+                    )
+                    assert data["temporal_context"][-1]["atom_ref"] == "prompt"
+                elif kind == "capture":
+                    captured = capture(f"capture-{n}")
+                    assert captured["evidence"]["evidence_id"]
+                    record["commit"] = (
+                        f"capture-{n}",
+                        captured["evidence"]["evidence_id"],
+                    )
+                    data = {}
+                elif kind == "transition":
+                    receipt = memory.transition(
+                        "project",
+                        f"run-{n}",
+                        "Review evidence",
+                        "active",
+                        [],
+                        f"step-{n}",
+                        {},
+                        work_details={"summary": "review " * args.words},
+                    )
+                    assert receipt
+                    record["commit"] = (f"step-{n}", receipt)
+                    data = {}
+                elif kind == "packet":
+                    data = client.retrieve(cues=[f"review evidence {n}"], **READ)
+                    if not data["items"]:
+                        record["empty_packets"] = 1
+                    assert data["items"]
+                    record["compact_packets"] = int(
+                        any(
+                            i["rendered_content"].get("payload_location")
+                            for i in data["items"]
+                        )
+                    )
+                else:
+                    context = {"project_id": "project-0", "bind_page_sources": True}
+                    if kind == "scoped":
+                        context["require_scoped_seeds"] = True
+
+                    def frame():
+                        return client.compile_memory_frame(
+                            need="Review project evidence and the latest report",
+                            purpose="review",
+                            depth="working_frame",
+                            task_context=context,
+                            token_budget=4000,
+                            **READ,
+                        )
+
+                    data = frame()
+                    assert data["units"] and data["budget"]["used_bytes"] <= 16000
+                    record["resident"] = len(data["source_atom_refs"])
+                    record["truncated"] = int(bool(data["truncated"]))
+                    if kind == "page":
+                        page = data["page_index"][0]
+                        trace = capture(f"trace-{n}")
+                        record["commit"] = (
+                            f"trace-{n}",
+                            trace["evidence"]["evidence_id"],
+                        )
+                        for attempt in range(3):
+                            try:
+                                loaded = client.load_memory_page(
+                                    **(
+                                        {"allow_evidence_advance": True}
+                                        if getattr(
+                                            client,
+                                            "supports_coherent_work_reads",
+                                            False,
+                                        )
+                                        else {}
+                                    ),
+                                    frame_id=data["frame_id"],
+                                    revision=data["revision"],
+                                    page=page,
+                                    need="Review evidence",
+                                    purpose="review",
+                                    depth="focused",
+                                    token_budget=4000,
+                                    **READ,
+                                )
+                                assert loaded["units"] and not loaded.get("omissions")
+                                break
+                            except AmosRevisionConflict:
+                                if attempt == 2:
+                                    raise
+                                record["refresh"] = attempt + 1
+                                record["packets"].append(data["frame_id"])
+                                data = frame()
+                                page = next(
+                                    p
+                                    for p in data["page_index"]
+                                    if all(
+                                        p.get(k) == page.get(k)
+                                        for k in (
+                                            "source_atom_refs",
+                                            "relationship_refs",
+                                            "source_revision_digest",
+                                            "unit_ref",
+                                        )
+                                    )
+                                )
+                packet = data.get("packet_id") or data.get("frame_id")
+                if packet:
+                    record["packets"].append(packet)
+            except Exception as exc:  # noqa: BLE001 - every failed attempt counts
+                record["error"] = getattr(exc, "error_code", None) or type(exc).__name__
+            elapsed = time.monotonic() - scheduled
+            if elapsed > 30:
+                record["error"] = "deadline"
+            return kind, elapsed, record
+
+        def collect(future):
+            kind, seconds, row = future.result()
+            timings[kind].append(seconds * 1000)
+            error = row.pop("error", "")
+            if error:
+                failures[f"{kind}.{error}"] += 1
+            receipts = row.pop("packets")
+            counts["feedback_reads"] += len(receipts)
+            packets.update(receipts)
+            saved = row.pop("commit", None)
+            if saved:
+                commits[saved[0]] = saved[1]
+            counts.update(row)
+
+        try:
+            peak_wait = peak_wal = 0
+            next_tick = time.monotonic() + 5
+            with ThreadPoolExecutor(max_workers=args.clients) as pool:
+                start = time.monotonic()
+                futures = deque()
+                max_pending = 0
+                for n in range(args.calls):
+                    scheduled = start + n / args.rate
+                    if n % 100 == 0 and shutil.disk_usage(tmp).free < 2**30:
+                        raise RuntimeError("Disk stop limit")
+                    time.sleep(max(0, scheduled - time.monotonic()))
+                    while futures and futures[0].done():
+                        collect(futures.popleft())
+                    peak_wait = max(
+                        peak_wait, server.amos.store.writer_status()["waiting"]
+                    )
+                    wal = Path(str(path) + "-wal")
+                    peak_wal = max(peak_wal, wal.stat().st_size if wal.exists() else 0)
+                    if args.stress and scheduled >= next_tick:
+                        server.memory_policy_worker.request_tick(trigger="benchmark")
+                        next_tick = scheduled + 5
+                    futures.append(
+                        pool.submit(operation, kinds[n % len(kinds)], n, scheduled)
+                    )
+                    max_pending = max(max_pending, len(futures))
+                    if max_pending > max(args.clients * 2, 30 * args.rate):
+                        raise RuntimeError("Pending work exceeds the deadline window")
+                for future in futures:
+                    collect(future)
+            elapsed = time.monotonic() - start
+            used_cpu = time.process_time() - cpu
+            writer = server.amos.store.writer_status()
+            cache = server.vector_model_snapshots
+        finally:
+            client.close()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        service = Amos(path)
+        try:
+            policy = server.memory_policy_worker.status()
+            children = resource.getrusage(resource.RUSAGE_CHILDREN)
+            model = (
+                service.store.model_readiness()
+                if hasattr(service.store, "model_readiness")
+                else None
+            )
+            drain = {}
+            lifecycle = dict(
+                service.store.conn.execute(
+                    "SELECT lifecycle_state,count(*) FROM amos_atoms "
+                    "WHERE id LIKE 'item-%' GROUP BY lifecycle_state"
+                )
+            )
+            if args.stress and model:
+                # Report pre-drain state and explicit catch-up separately.
+                cleanup = service.memory_policy()["storage_cleanup"]
+                drain["before"] = service.policy._queue_pressure(cleanup, False)
+                started = time.monotonic()
+                service.indexes._rebuild_derived_indexes(rebuild_text_index=False)
+                drain["rebuild_s"] = time.monotonic() - started
+                drain["refreshed_model"] = service.store.model_readiness()
+                # Allow the last idempotency entries to age into eligibility.
+                time.sleep(6)
+                drain["policy_status"] = service.run_memory_policy(
+                    trigger="benchmark_drain"
+                )["status"]
+                drain["after"] = service.policy._queue_pressure(cleanup, False)
+            invalid = 0
+            for key, ref in commits.items():
+                record = service.store.get_evidence(ref)
+                saved = service.store.get_idempotency(
+                    service.store.conn, "load-test", key
+                )
+                if not record or not saved:
+                    invalid += 1
+                elif key.startswith("step-"):
+                    payload = record["payload"]
+                    event_id = payload.get("event_id") or payload.get("event", {}).get(
+                        "event_id"
+                    )
+                    head = service.store.get_memory_head(
+                        scope=SCOPE,
+                        series_kind="project_work",
+                        series_id="run-" + key[5:],
+                    )
+                    if (
+                        not head
+                        or head["head_version"] != 1
+                        or head["journal_event_id"] != event_id
+                        or saved["event_id"] != event_id
+                    ):
+                        invalid += 1
+                elif record["source_ref"] != key or record["payload"] != {"value": key}:
+                    invalid += 1
+
+            def stats(times):
+                ordered = sorted(times)
+                return {
+                    "n": len(times),
+                    **{
+                        f"p{q}": round(ordered[math.ceil(q * len(times) / 100) - 1], 3)
+                        for q in (50, 95, 99)
+                    },
+                }
+
+            return {
+                "parameters": vars(args),
+                "decay_limits": {
+                    k: v
+                    for k, v in service.memory_policy()["decay"].items()
+                    if k in {"max_atoms", "max_active_atoms", "max_proposed_atoms"}
+                },
+                "seed_lifecycle": lifecycle,
+                "elapsed_s": elapsed,
+                "wire": wire,
+                "commit_checks": len(commits),
+                "invalid_commits": invalid,
+                "writer_lanes": writer.get("lane_timing"),
+                "peak_writer_waiters": peak_wait,
+                "peak_wal_bytes": peak_wal,
+                "maintenance_errors": policy["error_count"],
+                "maintenance_runs": policy["run_count"],
+                "cache_hits": getattr(cache, "hits", None),
+                "cache_misses": getattr(cache, "misses", None),
+                "live_events": service.store.journal_storage_status()[
+                    "live_event_count"
+                ],
+                "model": model,
+                "manual_drain": drain,
+                "max_uncollected": max_pending,
+                "worker_cpu_s": children.ru_utime
+                + children.ru_stime
+                - worker_cpu.ru_utime
+                - worker_cpu.ru_stime,
+                "worker_peak_rss_kib": children.ru_maxrss,
+                "successful_per_s": (args.calls - sum(failures.values()))
+                / max(elapsed, args.calls / args.rate),
+                "milliseconds_including_failures": {
+                    k: stats(v) for k, v in timings.items()
+                },
+                "failures": failures,
+                "counts": counts,
+                "packet_ids": len(packets),
+                "missing_receipts": sum(
+                    service.store.get_packet_feedback_receipt(p) is None
+                    for p in packets
+                ),
+                "cpu_s": used_cpu,
+                "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                "revision": service.store.graph_version(),
+                "latent_tokens": len(service.store.list_token_latent_vectors()),
+                "replay": service.verify_replay()["status"],
+                "journal": service.verify_journal_chain()["status"],
+            }
+        finally:
+            service.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name, default in dict(
+        atoms=64, words=32, calls=32, clients=4, rate=2.0
+    ).items():
+        parser.add_argument("--" + name, type=type(default), default=default)
+    parser.add_argument("--mix", default="", help="comma-separated route names")
+    parser.add_argument(
+        "--active-limit", type=int, help="stress fixture active record capacity"
+    )
+    parser.add_argument(
+        "--hot-limit",
+        type=int,
+        help="stress fixture combined active and proposed capacity",
+    )
+    parser.add_argument(
+        "--segment-events", type=int, default=64, help="stress fixture journal batch"
+    )
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="accelerate maintenance on the private fixture",
+    )
+    args = parser.parse_args()
+    if args.segment_events < 8 or any(
+        limit is not None and limit < 1 for limit in (args.hot_limit, args.active_limit)
+    ):
+        parser.error("invalid fixture capacity")
+    if not args.stress and (
+        args.hot_limit or args.active_limit or args.segment_events != 64
+    ):
+        parser.error("capacity switches require --stress")
+    if (
+        not math.isfinite(args.rate)
+        or min(args.atoms, args.calls, args.rate, args.clients) <= 0
+        or args.words < 0
+    ):
+        parser.error("invalid workload size")
+    print(json.dumps(run(args), sort_keys=True))

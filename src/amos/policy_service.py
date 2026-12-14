@@ -542,8 +542,9 @@ class PolicyService:
                 completed_graph_version = self.store.graph_version() + 1
                 if isinstance(results.get("index"), Mapping):
                     index_result = dict(results["index"])
-                    if int(index_result.get("graph_version", -1)) != int(
-                        completed_graph_version
+                    published = self.store.published_model()
+                    if index_result.get("status") != "stale" and (
+                        not published or published["epoch"] != self.store.text_epoch()
                     ):
                         index_result["status"] = "stale"
                         index_result["reason"] = (
@@ -981,6 +982,8 @@ class PolicyService:
             int(journal_compaction.get("max_events_per_segment", 512) or 512),
         )
         cleanup["journal_compaction"] = {
+            "chunked": bool(journal_compaction.get("chunked", True)),
+            "max_segment_bytes": max(1, int(journal_compaction.get("max_segment_bytes", 64 * 1024**2))),
             "enabled": bool(journal_compaction.get("enabled", True)),
             "max_events_per_segment": max_events_per_segment,
             "min_events_per_segment": max(
@@ -1452,14 +1455,10 @@ class PolicyService:
             max_proposed_atoms = max(
                 1, int(decay.get("max_proposed_atoms", max_atoms) or max_atoms)
             )
-            hot_atoms = self.store.list_atoms_filtered(
-                lifecycle_states=["active", "proposed"]
-            )
-            active_count = sum(
-                atom.get("lifecycle_state") == "active" for atom in hot_atoms
-            )
-            proposed_count = len(hot_atoms) - active_count
-            if len(hot_atoms) >= max_atoms:
+            counts = self.store.atom_counts_by("lifecycle_state")
+            active_count = counts.get("active", 0)
+            proposed_count = counts.get("proposed", 0)
+            if active_count + proposed_count >= max_atoms:
                 reasons.append("memory_atom_pressure:hot")
             if active_count >= max_active_atoms:
                 reasons.append("memory_atom_pressure:active")
@@ -1974,6 +1973,53 @@ class PolicyService:
             },
         }
 
+    def _queue_pressure(self, cleanup, pressure):
+        journal = cleanup.get("journal_compaction") or {}
+        age = cleanup.get(
+            "pressure_compact_idempotency_after_seconds"
+            if pressure
+            else "compact_idempotency_after_seconds"
+        )
+        queues = self.store.maintenance_queues(
+            tail=int(journal.get("retain_tail_events", 128)),
+            older_than=self._iso_before_seconds(int(age)) if age is not None else "",
+        )
+        for queue in queues.values():
+            queue["oldest_age_seconds"] = (
+                self._seconds_since(queue["oldest"]) if queue["oldest"] else 0
+            )
+        events = queues["journal"]
+        keys = queues["idempotency"]
+        minimum = int(
+            journal.get(
+                "pressure_min_events_per_segment"
+                if pressure
+                else "min_events_per_segment",
+                128,
+            )
+        )
+        events["catchup"] = bool(
+            journal.get("enabled", True)
+            and events["rows"] >= minimum
+            and (
+                events["rows"] >= journal.get("max_events_per_segment", 512)
+                or events["bytes"] >= journal.get("max_segment_bytes", 64 * 1024**2)
+                or events["oldest_age_seconds"]
+                >= cleanup.get("min_interval_seconds", 900)
+            )
+        )
+        batch = cleanup.get("max_idempotency_compactions_per_tick", 512)
+        keys["catchup"] = bool(
+            batch
+            and keys["rows"]
+            and (
+                keys["rows"] >= batch
+                or keys["bytes"] >= 4 * 1024**2
+                or keys["oldest_age_seconds"]
+                >= int(age or 0) + cleanup.get("min_interval_seconds", 900)
+            )
+        )
+        return queues
 
     def _storage_cleanup_due(
         self,
@@ -1996,8 +2042,21 @@ class PolicyService:
         )
         idle_elapsed = self._seconds_since(last_foreground)
         idle_after = int(cleanup.get("idle_after_seconds", 300) or 0)
+        last_cleanup = self.store.get_meta("last_storage_cleanup_at") or state.get(
+            "last_storage_cleanup_at"
+        )
+        cleanup_elapsed = self._seconds_since(last_cleanup)
+        backlog_due = False
+        if cleanup_elapsed is None or cleanup_elapsed >= cleanup.get(
+            "pressure_catchup_interval_seconds", 60
+        ):
+            backlog_due = any(
+                q["catchup"]
+                for q in self._queue_pressure(cleanup, pressure_triggered).values()
+            )
         if (
             not pressure_triggered
+            and not backlog_due
             and idle_elapsed is not None
             and idle_elapsed < idle_after
             and not force
@@ -2011,22 +2070,18 @@ class PolicyService:
                 "idle_after_seconds": idle_after,
                 "last_foreground_activity_at": last_foreground,
             }
-        last_cleanup = (
-            self.store.get_meta("last_storage_cleanup_at")
-            or state.get("last_storage_cleanup_at")
-        )
-        cleanup_elapsed = self._seconds_since(last_cleanup)
         catchup_pending = bool(
             state.get("storage_cleanup_catchup_pending", False)
         )
+        expedite = catchup_pending or backlog_due
         min_interval = int(
             cleanup.get(
                 "pressure_catchup_interval_seconds"
-                if catchup_pending
+                if expedite
                 else "pressure_min_interval_seconds"
                 if pressure_triggered
                 else "min_interval_seconds",
-                60 if catchup_pending else 300 if pressure_triggered else 900,
+                60 if expedite else 300 if pressure_triggered else 900,
             )
             or 0
         )
@@ -2094,6 +2149,8 @@ class PolicyService:
             "reason": (
                 "force"
                 if force
+                else "queue_backlog"
+                if backlog_due and not catchup_pending
                 else "capacity_catchup"
                 if catchup_pending
                 else "capacity_pressure"
@@ -2332,12 +2389,10 @@ class PolicyService:
             older_than = self._iso_before_seconds(int(compact_after))
             while remaining > 0:
                 batch_limit = min(write_batch_size, remaining)
-                with self.store.transaction() as conn:
-                    compacted = self.store.compact_idempotency_responses(
-                        conn,
-                        older_than=older_than,
-                        max_rows=batch_limit,
-                    )
+                compacted = self.store.compact_idempotency_responses(
+                    older_than=older_than,
+                    max_rows=batch_limit,
+                )
                 compacted_rows = int(compacted.get("rows", 0) or 0)
                 for key in (
                     "rows",
@@ -2347,8 +2402,9 @@ class PolicyService:
                 ):
                     idempotency[key] += int(compacted.get(key, 0) or 0)
                 remaining -= compacted_rows
-                if compacted_rows < batch_limit:
+                if not compacted_rows:
                     break
+                self.store.cooperative_maintenance_yield()
 
         for batch_number, batch in enumerate(
             (
@@ -2569,6 +2625,8 @@ class PolicyService:
         if journal_policy.get("enabled", True):
             try:
                 journal_compaction = self.store.compact_journal_segment(
+                    chunked=journal_policy.get("chunked", True),
+                    max_segment_bytes=journal_policy.get("max_segment_bytes", 64 * 1024**2),
                     max_events=int(
                         journal_policy.get("max_events_per_segment", 512) or 512
                     ),
@@ -2584,9 +2642,8 @@ class PolicyService:
                     retain_tail_events=int(
                         journal_policy.get("retain_tail_events", 128) or 0
                     ),
-                    retain_snapshots=int(
-                        journal_policy.get("retain_snapshots", 1) or 1
-                    ),
+                    retain_snapshots=max(2 if journal_policy.get("chunked", True) else 1,
+                                         int(journal_policy.get("retain_snapshots", 1) or 1)),
                     retain_full_segments=int(
                         journal_policy.get("retain_full_segments", 2) or 0
                     ),
@@ -2658,9 +2715,11 @@ class PolicyService:
                 or index_prune.get("limit_reached", False)
             )
         )
+        queues = self._queue_pressure(cleanup, pressure_triggered)
         capacity_after = self.store.storage_usage()
         return {
             "status": "completed",
+            "queues": queues,
             "due": dict(due),
             "retention_profile": {
                 "pressure_mode": pressure_mode,
@@ -3683,6 +3742,7 @@ class PolicyService:
             "remaining_eligible_policyless_count": (
                 remaining_eligible_policyless_count
             ),
+            "no_progress": bool(remaining_above_low_water and not actions),
             "remaining_eligible_proposed_count": (
                 remaining_eligible_proposed_count
             ),

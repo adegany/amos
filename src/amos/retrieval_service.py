@@ -521,6 +521,7 @@ class RetrievalService:
         type_filter: Sequence[str] | None = None,
         payload_filter: Mapping[str, Sequence[Any]] | None = None,
         result_payload_filter: Mapping[str, Sequence[Any]] | None = None,
+        compact_if_empty: bool = False,
         attention_context: Mapping[str, Any] | None = None,
         run_policy: bool = True,
         _policy_already_run: bool = False,
@@ -586,7 +587,12 @@ class RetrievalService:
             "candidate_scan_limit": candidate_scan_limit,
             "run_policy": bool(run_policy),
         }
+        if compact_if_empty is True:
+            request["compact_if_empty"] = True
         graph_version = self.store.graph_version()
+        publication = self.store.published_model()
+        if publication:
+            request["model_fingerprint"] = publication["fingerprint"]
         cached = self.store.get_cached_packet(
             request=request, graph_version=graph_version
         )
@@ -691,11 +697,11 @@ class RetrievalService:
         else:
             candidate_atom_ids = set(indexed_candidate_ids or [])
             candidate_atom_ids.update(latent_candidate_ids)
-            atoms = self.store.list_atoms_filtered(
-                types=filtered_types,
-                lifecycle_states=lifecycle_states,
-                atom_ids=sorted(candidate_atom_ids.intersection(eligible_atom_ids)),
-            )
+            # Retain already-authorized snapshot objects through ranking.
+            atoms = [
+                atom for atom in eligible_atoms if atom["id"] in candidate_atom_ids
+            ]
+            atoms.sort(key=lambda atom: str(atom.get("updated_at") or ""), reverse=True)
         atom_refs = [str(atom["id"]) for atom in atoms]
         superseded_refs = self._active_superseded_refs(atom_refs)
         edge_degrees = self._hot_graph_edge_degree_counts(atoms)
@@ -717,7 +723,7 @@ class RetrievalService:
         )
         timer.checkpoint("retrieval_graph_activation")
         for index, atom in enumerate(atoms):
-            if index % 32 == 0:
+            if index % 8 == 0:
                 timer.checkpoint("retrieval_ranking")
             atom_ref = atom["id"]
             if atom.get("deleted"):
@@ -780,6 +786,7 @@ class RetrievalService:
         byte_budget = self._byte_budget(token_or_byte_budget)
         used_bytes = 0
         items = []
+        fallback = None
         for index, (score, atom) in enumerate(candidates):
             if index % 32 == 0:
                 timer.checkpoint("retrieval_rendering")
@@ -799,10 +806,24 @@ class RetrievalService:
             omissions.extend(evidence_omissions)
             rendered_size = len(canonical_json(item).encode("utf-8"))
             if used_bytes + rendered_size > byte_budget:
+                # Preserve ordinary selection. Only an otherwise empty result
+                # may use the top fitting item without its redundant payload.
+                if compact_if_empty is True and not items and fallback is None:
+                    compact = dict(item["rendered_content"])
+                    compact.pop("payload", None)
+                    compact["payload_location"] = "item.payload"
+                    alternate = {**item, "rendered_content": compact}
+                    size = len(canonical_json(alternate))
+                    if size <= byte_budget:
+                        fallback = (alternate, size, len(omissions))
                 omissions.append({"atom_ref": atom["id"], "reason": "budget_exhausted"})
                 continue
             used_bytes += rendered_size
             items.append(item)
+        if not items and fallback is not None:
+            selected, used_bytes, omission_index = fallback
+            items.append(selected)
+            omissions.pop(omission_index)
         timer.checkpoint("retrieval_rendering")
         for rank, item in enumerate(items, start=1):
             item["rank"] = rank
@@ -932,7 +953,7 @@ class RetrievalService:
             return []
         scored: list[tuple[float, str]] = []
         for index, atom in enumerate(atoms):
-            if index % 32 == 0:
+            if index % 8 == 0:
                 check_deadline("retrieval_latent_scoring")
             search_index = self._atom_search_index(atom)
             similarity = max(

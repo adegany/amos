@@ -116,8 +116,12 @@ def utc_now() -> str:
 
 
 def canonical_json(value: Any) -> str:
-    ensure_jsonable(value)
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    try:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"value is not JSON-compatible: {exc}") from exc
 
 
 def digest(value: Any) -> str:

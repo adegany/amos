@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 from ._service_support import LOW_HEALTH_STATES, access_visible, scope_visible
 from .errors import (
+    BatchTooLarge,
     CASConflict,
     CognitiveWorkspaceBudgetExceeded,
     StaleFrameError,
@@ -21,6 +22,7 @@ from .errors import (
 )
 from .governance_service import GovernanceService
 from .maintenance import context_compaction_source_digest
+from .request_context import check_deadline
 from .schemas import (
     CONTEXT_COMPACTION_PROFILE,
     SCHEMA_VERSION,
@@ -68,6 +70,7 @@ class ContinuityService:
         self._mark_foreground_activity = access._mark_foreground_activity
         self._idempotency_hit = access._idempotency_hit
         self._record_idempotency = access._record_idempotency
+        self._capture_event = mutations.capture_event
         self._prepare_committed_atom = indexes._prepare_committed_atom
         self._attach_search_index = indexes._attach_search_index
         self._intrinsic_edges_for_atom = graph._intrinsic_edges_for_atom
@@ -392,6 +395,99 @@ class ContinuityService:
                         "restricted access_policy.visibility"
                     )
 
+    def _prior_transaction(self, conn, actor, key, request):
+        # Older Jev clients stored the full response in a separate capture.
+        # Verify BOTH the original operation and the evidence before accepting
+        # an upgrade retry, including after either idempotency row was compacted.
+        if key and request.get("receipt_source_type"):
+            existing = self.store.get_idempotency(conn, actor, key)
+            if existing is None:
+                return None
+            legacy = dict(request)
+            source_type = legacy.pop("receipt_source_type")
+            if existing["payload_digest"] == digest(legacy):
+                captured = self.store.get_idempotency(conn, actor, key + ":receipt")
+                if captured is None:
+                    # A legacy response could be lost after the original commit,
+                    # before its independent evidence write. Never replay the CAS.
+                    if not self.store.in_write_transaction:
+                        return None
+                    event = self.store.get_event(existing["event_id"])
+                    if (
+                        not event
+                        or event["event_type"] != "memory_transaction_committed"
+                        or event["actor"] != actor
+                        or event["idempotency_key"] != key
+                        or event["payload"]["scope"] != request["scope"]
+                    ):
+                        raise ValidationError("legacy transaction cannot be verified")
+                    summary = {
+                        "profile": "amos.transaction-receipt.v1",
+                        "legacy": True,
+                        "status": "committed",
+                        "event_id": event["event_id"],
+                        "checksum": event["checksum"],
+                        "revision": {
+                            "graph_version": event["graph_version"],
+                            "journal_head": event["checksum"],
+                        },
+                        "heads": [
+                            {
+                                **head,
+                                "journal_event_id": event["event_id"],
+                                "updated_at": event["accepted_at"],
+                            }
+                            for head in event["payload"]["projected_heads"]
+                        ],
+                        "receipt_refs": request["receipt_refs"],
+                    }
+                    result = self._capture_event(
+                        actor=actor,
+                        source_type=source_type,
+                        source_ref=key + ":receipt",
+                        payload=summary,
+                        scope=request["scope"],
+                        idempotency_key=key + ":receipt",
+                        access_policy={
+                            "visibility": [actor],
+                            "mutable_by": ["owner"],
+                            "sensitivity": "normal",
+                        },
+                    )
+                    return {**summary, "receipt_id": result["evidence"]["evidence_id"]}
+                if captured:
+                    response = captured["response"]
+                    refs = response.get("evidence_refs") or [
+                        (response.get("evidence") or {}).get("evidence_id")
+                    ]
+                    record = self.store.get_evidence(refs[0]) if refs[0] else None
+                    if (
+                        record
+                        and isinstance(record.get("payload"), Mapping)
+                        and record["source_type"] == source_type
+                        and record["scope"] == request["scope"]
+                        and record["source_ref"] == key + ":receipt"
+                    ):
+                        payload = record["payload"]
+                        if (
+                            payload.get("profile") == "amos.transaction-receipt.v1"
+                            and payload.get("legacy") is True
+                            and payload.get("event_id") == existing["event_id"]
+                        ):
+                            return {**payload, "receipt_id": refs[0]}
+                        if (
+                            isinstance(payload.get("event"), Mapping)
+                            and payload["event"].get("event_id") == existing["event_id"]
+                        ):
+                            return {
+                                "profile": "amos.transaction-receipt.v1",
+                                "status": "committed",
+                                "event_id": existing["event_id"],
+                                "receipt_id": refs[0],
+                                "legacy": True,
+                            }
+        return self._idempotency_hit(conn, actor, key, request)
+
     def commit_memory_transaction(
         self,
         *,
@@ -400,6 +496,7 @@ class ContinuityService:
         edges: Sequence[Mapping[str, Any]] | None = None,
         head_updates: Sequence[Mapping[str, Any]] | None = None,
         receipt_refs: Sequence[str] | None = None,
+        receipt_source_type: str | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -428,20 +525,41 @@ class ContinuityService:
             "receipt_refs": receipts,
             "scope": dict(transaction_scope),
         }
+        if receipt_source_type is not None:
+            self._required_text(idempotency_key, "idempotency_key")
+            request_payload["receipt_source_type"] = self._required_text(
+                receipt_source_type, "receipt_source_type"
+            )
         ensure_jsonable(request_payload)
         self._mark_foreground_activity(actor)
 
-        with self.store.transaction() as conn:
-            prior = self._idempotency_hit(
+        def prepare_atoms():
+            return [
+                self._prepare_committed_atom(self._scoped_atom(item, transaction_scope))
+                for item in atom_input
+            ]
+
+        with self.store.read_snapshot() as conn:
+            prior = self._prior_transaction(
                 conn, actor, idempotency_key, request_payload
             )
             if prior is not None:
                 return prior
-
+            model = self.store.model_identity()
+            prepared = prepare_atoms()
             prepared_evidence = [
                 self._scoped_evidence(item, transaction_scope)
                 for item in evidence_input
             ]
+
+        with self.store.transaction() as conn:
+            prior = self._prior_transaction(
+                conn, actor, idempotency_key, request_payload
+            )
+            if prior is not None:
+                return prior
+            if model != self.store.model_identity():
+                prepared = prepare_atoms()
             evidence_ids: set[str] = set()
             for item in prepared_evidence:
                 evidence_id = str(item["evidence_id"])
@@ -451,12 +569,6 @@ class ContinuityService:
                     )
                 evidence_ids.add(evidence_id)
 
-            prepared = [
-                self._prepare_committed_atom(
-                    self._scoped_atom(item, transaction_scope)
-                )
-                for item in atom_input
-            ]
             prepared_by_id: dict[str, dict[str, Any]] = {}
             for atom in prepared:
                 atom_id = str(atom["id"])
@@ -758,6 +870,38 @@ class ContinuityService:
                     "journal_head": str(event["checksum"]),
                 },
             }
+            if receipt_source_type is not None:
+                # A nested capture joins this transaction. Its event carries
+                # the first event's checksum without a circular hash dependency.
+                summary = {
+                    "profile": "amos.transaction-receipt.v1",
+                    "status": "committed",
+                    "event_id": event["event_id"],
+                    "checksum": event["checksum"],
+                    "revision": response["revision"],
+                    "heads": committed_heads,
+                    "atom_refs": list(prepared_by_id),
+                    "edge_refs": [edge["edge_id"] for edge in resolved_edges],
+                    "evidence_refs": sorted(evidence_ids),
+                    "receipt_refs": receipts,
+                }
+                captured = self._capture_event(
+                    source_type=receipt_source_type,
+                    source_ref=idempotency_key + ":receipt",
+                    actor=actor,
+                    scope=transaction_scope,
+                    payload=summary,
+                    access_policy={
+                        "visibility": ["all"],
+                        "mutable_by": ["owner"],
+                        "sensitivity": "normal",
+                    },
+                    idempotency_key=idempotency_key + ":receipt",
+                )
+                response = {
+                    **summary,
+                    "receipt_id": captured["evidence"]["evidence_id"],
+                }
             self._record_idempotency(
                 conn, actor, idempotency_key, request_payload, event, response
             )
@@ -2178,6 +2322,8 @@ class ContinuityService:
         include_archived: bool = False,
         include_low_health: bool = False,
         include_superseded: bool = False,
+        payload_only: bool = False,
+        _batch_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Read a bounded coherent set of exact atoms and canonical heads.
 
@@ -2228,7 +2374,7 @@ class ContinuityService:
         self._mark_foreground_activity(requester)
         revision = self.store.memory_revision()
         head_rows: list[dict[str, Any]] = []
-        head_atoms: dict[str, Mapping[str, Any]] = {}
+        head_refs: list[str] = []
         for request in normalized_heads:
             head = self.store.get_memory_head(
                 scope=request_scope,
@@ -2242,9 +2388,7 @@ class ContinuityService:
                 })
                 continue
             head_ref = str(head["head_ref"])
-            atom = self.store.get_atom(head_ref)
-            if atom is not None:
-                head_atoms[head_ref] = atom
+            head_refs.append(head_ref)
             head_rows.append({
                 "status": "found",
                 **request,
@@ -2256,7 +2400,7 @@ class ContinuityService:
 
         all_atom_ids = list(dict.fromkeys([
             *normalized_atom_ids,
-            *head_atoms,
+            *head_refs,
         ]))
         superseded_refs = (
             self._active_superseded_refs(all_atom_ids)
@@ -2265,7 +2409,11 @@ class ContinuityService:
         )
 
         def visible_atom(atom_id: str) -> tuple[Mapping[str, Any] | None, str | None]:
-            atom = head_atoms.get(atom_id) or self.store.get_atom(atom_id)
+            nonlocal used
+            check_deadline("canonical_batch")
+            if atom_id in atoms_by_id:
+                return atoms_by_id[atom_id], None
+            atom = self.store.get_atom(atom_id)
             if atom is None:
                 return None, "not_found"
             if atom.get("deleted"):
@@ -2290,8 +2438,15 @@ class ContinuityService:
                 return None, "contradicted"
             if health in LOW_HEALTH_STATES and not include_low_health:
                 return None, f"health:{health}"
+            if payload_only:
+                atom = {"id": atom_id, "payload": atom["payload"]}
+            if _batch_bytes and len(all_atom_ids) > 1:
+                used += len(canonical_json(atom))
+                if used > _batch_bytes:
+                    raise BatchTooLarge("Request fewer canonical records")
             return atom, None
 
+        used = 0
         atom_rows: list[dict[str, Any]] = []
         atoms_by_id: dict[str, Mapping[str, Any]] = {}
         for atom_id in normalized_atom_ids:
@@ -2344,6 +2499,8 @@ class ContinuityService:
             "include_low_health": bool(include_low_health),
             "include_superseded": bool(include_superseded),
         }
+        if payload_only:
+            request["payload_only"] = True
         packet_id = stable_id("pkt", {
             "request": request,
             "revision": revision,

@@ -1,6 +1,12 @@
 """IndexService implementation for the AMOS service facade."""
 
 import threading
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from collections import OrderedDict
 from collections.abc import Callable
 
 from ._service_support import (
@@ -19,6 +25,33 @@ from ._service_support import (
     utc_now,
 )
 from .request_context import check_deadline, remaining_seconds
+from .schemas import canonical_json, digest
+from .errors import RequestDeadlineExceeded, ValidationError
+
+
+def _isolated_components(matrix, *, count, labels):
+    """Keep CPU-bound maintenance off HTTP threads, using the identical solver."""
+    job = canonical_json({"matrix": matrix, "count": count, "labels": labels})
+    check_deadline("lsa_cpu")
+    remaining = remaining_seconds()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-S",
+                str(Path(__file__).with_name("_lsa_worker.py")),
+            ],
+            input=job.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300 if remaining is None else min(300, remaining),
+            check=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RequestDeadlineExceeded("lsa_cpu") from exc
+    return [(value, vector) for value, vector in json.loads(result.stdout)]
 
 
 _RETRIEVAL_STOPWORDS = {
@@ -56,9 +89,26 @@ class VectorModelSnapshotCache:
     def __init__(self, *, retained_revisions: int = 4) -> None:
         self.retained_revisions = max(1, int(retained_revisions))
         self._condition = threading.Condition()
-        self._snapshots: dict[int, tuple[int, Mapping[str, Any]]] = {}
-        self._loading: set[int] = set()
+        self._snapshots: dict[tuple, tuple[int, Mapping[str, Any]]] = {}
+        self._loading: set[tuple] = set()
+        self._vectors = OrderedDict()
+        self.hits = self.misses = 0
         self._generation = 0
+
+    def vector(self, key, compute):
+        with self._condition:
+            cached = self._vectors.get(key)
+            if cached is not None:
+                self._vectors.move_to_end(key)
+                self.hits += 1
+                return list(cached)
+            self.misses += 1
+        result = tuple(compute())
+        with self._condition:
+            self._vectors[key] = result
+            if len(self._vectors) > 8192:
+                self._vectors.popitem(last=False)
+        return list(result)
 
     def get_or_load(
         self,
@@ -66,8 +116,9 @@ class VectorModelSnapshotCache:
         loader: Callable[[], Mapping[str, Any]],
         *,
         refresh: bool = False,
+        identity: tuple = (),
     ) -> tuple[int, Mapping[str, Any]]:
-        graph_version = int(graph_version)
+        graph_version = (int(graph_version), *identity)
         while True:
             with self._condition:
                 cached = self._snapshots.get(graph_version)
@@ -300,6 +351,16 @@ class IndexService:
     def _atom_search_index(
         self, atom: Mapping[str, Any], *, allow_stale: bool = False
     ) -> dict[str, Any]:
+        memo = self.store.snapshot_indexes()
+        if memo is None or allow_stale:
+            return self._resolve_index(atom, allow_stale=allow_stale)
+        key = (id(atom), self._smp_vector_model_generation)
+        if key not in memo:
+            # Hold the object so a different candidate cannot reuse its id.
+            memo[key] = (atom, self._resolve_index(atom, allow_stale=False))
+        return memo[key][1]
+
+    def _resolve_index(self, atom, *, allow_stale):
         index_refs = atom.get("index_refs", {})
         if isinstance(index_refs, Mapping):
             stored = index_refs.get(SEARCH_INDEX_REF)
@@ -330,9 +391,31 @@ class IndexService:
                         "vector_model": dict(stored.get("vector_model") or {}),
                     }
                     stale = not self.smp._stored_vector_matches(stored)
-                    if stale and not allow_stale:
+                    if stale and not allow_stale and self._smp_vector_model_generation is None:
                         return self._search_index_for_atom(atom)
-                    if stale:
+                    if stale and not allow_stale:
+                        # The text and lexical features already use this schema.
+                        # Only the vector depends on the published generation.
+                        model = self.smp.vector_model_info()
+                        text = self._search_text_for_atom(atom)
+                        index["text"] = text
+                        key = (
+                            self.store._runtime_key,
+                            model["fingerprint"],
+                            self.smp.processor_id,
+                            self.smp.processor_version,
+                            SEARCH_INDEX_SCHEMA,
+                            atom.get("id"),
+                            atom.get("version"),
+                            hashlib.sha256(
+                                text.encode("utf-8", "surrogatepass")
+                            ).digest(),
+                        )
+                        index["vector"] = self._vector_model_snapshots.vector(
+                            key, lambda: self.smp.encode(text)
+                        )
+                        index["vector_model"] = model
+                    elif stale:
                         index["vector_stale"] = True
                     return index
         return self._search_index_for_atom(atom)
@@ -360,38 +443,56 @@ class IndexService:
     def _sync_smp_vector_model(
         self, *, graph_version: int | None = None, force: bool = False
     ) -> dict[str, Any]:
+        if (
+            hasattr(self.store, "published_model")
+            and not self.store.in_read_snapshot
+            and not self.store.in_write_transaction
+        ):
+            with self.store.read_snapshot():
+                return self._sync_smp_vector_model(
+                    graph_version=graph_version, force=force
+                )
         canonical_graph_version = (
             self.store.graph_version() if graph_version is None else int(graph_version)
         )
-        metadata = {
-            str(item.get("index_name") or ""): int(
-                item.get("graph_version", 0) or 0
-            )
-            for item in self.store.list_derived_index_metadata()
-        }
-        published_revisions = [
-            metadata[name]
-            for name in (
-                "semantic_lexical_vectors",
-                "semantic_lsa_vectors",
-            )
-            if metadata.get(name, 0) > 0
-        ]
+        published = (
+            self.store.published_model()
+            if hasattr(self.store, "published_model")
+            else None
+        )
         vector_graph_version = (
-            min(published_revisions)
-            if published_revisions
-            else canonical_graph_version
+            published["graph_version"] if published else canonical_graph_version
+        )
+        identity = (
+            getattr(self.store, "_runtime_key", None),
+            published["fingerprint"] if published else None,
         )
 
         def load_snapshot() -> Mapping[str, Any]:
             check_deadline("vector_model_document_frequencies")
-            document_count = self.store.atom_text_document_count()
-            document_frequencies = self.store.token_document_frequencies()
+            if published:
+                document_count, document_frequencies = (
+                    self.store.published_frequencies()
+                )
+            else:
+                document_count = self.store.atom_text_document_count()
+                document_frequencies = self.store.token_document_frequencies()
             check_deadline("vector_model_latent_vectors")
             latent_vectors = self.store.list_token_latent_vectors(
                 graph_version=vector_graph_version
             )
+            if published and published["fingerprint"] != digest(
+                [
+                    published["config"],
+                    document_count,
+                    canonical_json(document_frequencies),
+                    latent_vectors,
+                ]
+            ):
+                raise ValidationError("published vector model input digest mismatch")
             return {
+                "fingerprint": published["fingerprint"] if published else digest(
+                    [document_count, document_frequencies, latent_vectors]),
                 "document_count": document_count,
                 "document_frequencies": document_frequencies,
                 "latent_vectors": latent_vectors,
@@ -405,6 +506,7 @@ class IndexService:
             vector_graph_version,
             load_snapshot,
             refresh=force,
+            identity=identity,
         )
         if (
             not force
@@ -413,6 +515,16 @@ class IndexService:
         ):
             return self.smp.vector_model_info()
         self.smp.configure_vector_model(
+            fingerprint=digest(
+                [
+                    snapshot["fingerprint"],
+                    self.smp.processor_id,
+                    self.smp.processor_version,
+                    getattr(self.smp, "dimensions", None),
+                    getattr(self.smp, "latent_weight", None),
+                    getattr(self.smp, "char_ngram_weight", None),
+                ]
+            ),
             document_frequencies=snapshot["document_frequencies"],
             document_count=int(snapshot["document_count"]),
             graph_version=vector_graph_version,
@@ -525,54 +637,123 @@ class IndexService:
                 if pruned_atoms < prune_batch_size:
                     break
 
-        # The O(terms^2) LSA build is CPU/read work. Hold a WAL snapshot, not
-        # SQLite's single-writer slot, and publish only if the base revision is
-        # still current when the final short write transaction begins.
+        config = digest(
+            [
+                maintenance.get("rebuild_lsa", True),
+                maintenance.get("lsa_dimensions", 32),
+                maintenance.get("lsa_max_terms", 300),
+                self.smp.processor_version,
+                SEARCH_INDEX_SCHEMA,
+            ]
+        )
         with self.store.read_snapshot():
             build_revision = self.store.memory_revision()
+            epoch = self.store.text_epoch()
+            previous = self.store.published_model()
+            if (
+                not rebuild_text_index
+                and previous
+                and previous["epoch"] == epoch
+                and previous["config"] == config
+            ):
+                return {
+                    "status": "unchanged",
+                    "graph_version": previous["graph_version"],
+                    "indexes": self.store.list_derived_index_metadata(),
+                    "rebuilt_atom_count": rebuilt_atoms,
+                    "write_batch_count": write_batch_count,
+                    "write_batch_size": write_batch_size,
+                }
             planned_graph_version = (
                 int(build_revision["graph_version"]) + publish_revision_offset
             )
-            lsa = self._build_lsa_token_vectors(
-                graph_version=planned_graph_version,
-                enabled=bool(maintenance.get("rebuild_lsa", True)),
-                dimensions=int(maintenance.get("lsa_dimensions", 32) or 0),
-                max_terms=int(maintenance.get("lsa_max_terms", 300) or 300),
+            dimensions = int(maintenance.get("lsa_dimensions", 32) or 0)
+            max_terms = int(maintenance.get("lsa_max_terms", 300) or 300)
+            enabled = bool(maintenance.get("rebuild_lsa", True))
+            rows = (
+                self.store.token_atom_index_rows(max_terms=max_terms)
+                if enabled and dimensions > 0
+                else []
             )
             atom_count = self.store.atom_count()
             token_count = self.store.atom_text_index_count()
             edge_count = self.store.edge_count()
+            documents = self.store.atom_text_document_count()
+            frequencies = canonical_json(self.store.token_document_frequencies())
+        # All inputs were pinned together. Release the WAL reader before computing.
+        lsa = self._build_lsa_token_vectors(
+            graph_version=planned_graph_version,
+            enabled=enabled,
+            dimensions=dimensions,
+            max_terms=max_terms,
+            rows=rows,
+            background=not rebuild_text_index,
+        )
+        fingerprint = digest([config, documents, frequencies, lsa.get("vectors")])
 
         with self.store.transaction() as conn:
             publish_revision = self.store.memory_revision()
-            coherent = publish_revision == build_revision
-            published_graph_version = (
-                planned_graph_version
-                if coherent
-                else int(publish_revision["graph_version"])
+            delta = self.store.text_epoch() - epoch
+            same_model = previous == self.store.published_model()
+            # Each term insertion or removal increments epoch. A positive
+            # delta equal to net growth proves there were no removals.
+            # On a busy append-only store advance to the pinned input
+            # revision, explicitly stale, instead of starving publication.
+            advancing = (
+                not rebuild_text_index
+                and same_model
+                and previous is not None
+                and previous["epoch"] < epoch
+                and delta > 0
+                and delta == self.store.atom_text_index_count() - token_count
+                and bool(lsa.get("vectors"))
             )
             published_lsa = dict(lsa)
-            if not coherent:
+            if not same_model or (delta != 0 and not advancing):
+                # Never wipe a good model or give mixed inputs a new revision.
+                return {
+                    "status": "stale",
+                    "reason": "text_changed_during_rebuild",
+                    "base_revision": build_revision,
+                    "publish_revision": publish_revision,
+                    "graph_version": int(publish_revision["graph_version"]),
+                    "write_batch_count": write_batch_count,
+                    "write_batch_size": write_batch_size,
+                    "rebuilt_atom_count": rebuilt_atoms,
+                    "indexes": [
+                        {"index_name": name, "freshness": "stale"}
+                        for name in (
+                            "semantic_lexical_vectors",
+                            "semantic_lsa_vectors",
+                            "graph_adjacency",
+                        )
+                    ],
+                }
+            published_graph_version = (
+                int(build_revision["graph_version"])
+                if advancing
+                else planned_graph_version
+            )
+            if advancing:
                 published_lsa.update(
-                    {
-                        "status": "stale",
-                        "freshness": "stale",
-                        "reason": "canonical_revision_advanced_during_rebuild",
-                        "planned_dimensions": int(
-                            published_lsa.get("dimensions", 0) or 0
-                        ),
-                        "dimensions": 0,
-                        "base_revision": build_revision,
-                        "current_revision": publish_revision,
-                        "vectors": {},
-                    }
+                    graph_version=published_graph_version, freshness="stale"
                 )
+            self.store.publish_model(
+                conn,
+                published_graph_version,
+                epoch,
+                fingerprint,
+                config,
+                documents,
+                frequencies,
+            )
+            published_lsa["input_fingerprint"] = fingerprint
+            # Packet keys include the publication fingerprint. Leave eviction
+            # to the bounded normal retirement path.
             latent_store = self.store.replace_token_latent_vectors(
                 conn,
                 graph_version=published_graph_version,
-                dimensions=int(published_lsa.get("dimensions", 0) or 0)
-                if coherent
-                else 0,
+                dimensions=int(published_lsa.get("dimensions", 0) or 0),
                 vectors=published_lsa.get("vectors", {})
                 if isinstance(published_lsa.get("vectors"), Mapping)
                 else {},
@@ -581,7 +762,7 @@ class IndexService:
                 conn,
                 index_name="semantic_lexical_vectors",
                 graph_version=published_graph_version,
-                freshness="fresh" if coherent else "stale",
+                freshness="stale" if advancing else "fresh",
                 details={
                     "atom_count": atom_count,
                     "token_count": token_count,
@@ -615,18 +796,24 @@ class IndexService:
                 conn,
                 index_name="graph_adjacency",
                 graph_version=published_graph_version,
-                freshness="fresh" if coherent else "stale",
+                freshness="fresh" if publish_revision == build_revision else "stale",
                 details={
                     "edge_count": edge_count,
                     "rebuildable_from_canonical": True,
                     "maintained_by": "memory_policy",
                 },
             )
-        self._sync_smp_vector_model(
-            graph_version=published_graph_version, force=True
-        )
+        with self.store.read_snapshot():
+            self._sync_smp_vector_model(
+                graph_version=published_graph_version, force=True
+            )
+        # Shared HTTP lanes can reuse prepared vectors. Keep warming bounded
+        # and independent of the publication transaction and stop on drift.
+        if not rebuild_text_index:
+            self.prime_vectors()
         return {
-            "status": "rebuilt" if coherent else "stale",
+            "status": "stale" if advancing else "rebuilt",
+            "published_partial_progress": advancing,
             "graph_version": published_graph_version,
             "base_revision": build_revision,
             "publish_revision": publish_revision,
@@ -638,6 +825,30 @@ class IndexService:
             "indexes": [lexical, lsa_index, graph],
         }
 
+    def prime_vectors(self, limit: int = 512) -> int:
+        with self.store.read_snapshot():
+            model = self.store.published_model()
+            if not model:
+                return 0
+            ids = [
+                r[0]
+                for r in self.store.conn.execute(
+                    "SELECT id FROM amos_atoms WHERE lifecycle_state='active' AND deleted=0 "
+                    "ORDER BY updated_at DESC,id LIMIT ?",
+                    (min(8192, max(0, limit)),),
+                )
+            ]
+        for start in range(0, len(ids), 16):
+            with self.store.read_snapshot():
+                if model != self.store.published_model():
+                    return start
+                self._sync_smp_vector_model()
+                for atom in self.store.list_atoms_filtered(
+                    atom_ids=ids[start : start + 16], lifecycle_states=["active"]
+                ):
+                    check_deadline("vector_prewarm")
+                    self._atom_search_index(atom)
+        return len(ids)
 
     def _build_lsa_token_vectors(
         self,
@@ -646,6 +857,8 @@ class IndexService:
         enabled: bool,
         dimensions: int,
         max_terms: int,
+        rows: list[tuple[str, str]] | None = None,
+        background: bool = False,
     ) -> dict[str, Any]:
         if not enabled or dimensions <= 0:
             return {
@@ -655,7 +868,8 @@ class IndexService:
                 "dimensions": 0,
                 "vectors": {},
             }
-        rows = self.store.token_atom_index_rows(max_terms=max_terms)
+        if rows is None:
+            rows = self.store.token_atom_index_rows(max_terms=max_terms)
         if not rows:
             return {
                 "status": "skipped",
@@ -701,7 +915,8 @@ class IndexService:
                     value = left_weight * right_weight
                     matrix[left][right] += value
                     matrix[right][left] += value
-        components = _top_symmetric_components(
+        solver = _isolated_components if background and n_terms >= 96 else _top_symmetric_components
+        components = solver(
             matrix,
             count=min(max(0, int(dimensions)), n_terms),
             labels=terms,
