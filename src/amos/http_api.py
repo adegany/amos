@@ -29,7 +29,8 @@ from .request_context import remaining_seconds, request_context, record_read_eff
 from .schemas import CONSTITUTIONAL_ATOM_TYPES
 from .service import Amos
 from .workers import (
-    BackgroundMemoryPolicyWorker, ExpiringMaintenanceLeaseGate, PassiveCheckpointWorker,
+    BackgroundMemoryPolicyWorker, ContinuousMaintenance, ExpiringMaintenanceLeaseGate,
+    PassiveCheckpointWorker,
 )
 
 
@@ -278,11 +279,12 @@ class AmosHTTPServer(ThreadingHTTPServer):
         maintenance_processor_paths: list[str] | None = None,
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
         checkpoint_every: int = 0,
+        continuous_maintenance: bool = False,
     ):
         if type(checkpoint_every) is not int or checkpoint_every < 0:
             raise ValueError("checkpoint_every must be a nonnegative integer")
-        if checkpoint_every and str(db_path) == ":memory:":
-            raise ValueError("early checkpoints require a file-backed database")
+        if (checkpoint_every or continuous_maintenance) and str(db_path) == ":memory:":
+            raise ValueError("maintenance workers require a file-backed database")
         self.db_path = db_path
         self._connections = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.maintenance_processor_paths = list(maintenance_processor_paths or [])
@@ -342,13 +344,18 @@ class AmosHTTPServer(ThreadingHTTPServer):
             execution_lock=self.maintenance_lock,
             maintenance_admission=self.maintenance_leases.admission,
         )
-        self.memory_policy_worker.start()
         self.service_lock = threading.RLock()
         self.closing = False
+        self.continuous = None
+        self.checkpoints = None
         handler = make_handler()
         handler.disable_nagle_algorithm = self.TCP_NODELAY
         super().__init__(server_address, handler)
-        self.checkpoints = None
+        if continuous_maintenance:
+            self.continuous = ContinuousMaintenance(new_amos, self.maintenance_leases.admission)
+            self.policy_worker_amos.policy.online_publication = True
+            self.continuous.start()
+        self.memory_policy_worker.start()
         if checkpoint_every:
             self.checkpoints = PassiveCheckpointWorker(self.amos.store, checkpoint_every)
             self.checkpoints.start()
@@ -565,6 +572,8 @@ class AmosHTTPServer(ThreadingHTTPServer):
         with self.service_lock:
             self.closing = True
         self.memory_policy_worker.stop(timeout=30.0)
+        if self.continuous is not None:
+            self.continuous.stop()
         if self.checkpoints is not None:
             self.checkpoints.stop()
         with self.inventory_cache_lock:
@@ -1013,6 +1022,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     )
                 if path == "/v1/health/capacity":
                     payload = amos.health_capacity()
+                    if server.continuous is not None:
+                        payload["continuous_maintenance"] = server.continuous.status()
                     if server.checkpoints is not None:
                         payload["early_checkpoints"] = server.checkpoints.status()
                     payload["request_admission"] = {
@@ -1766,6 +1777,7 @@ def serve(
     maintenance_processor_paths: list[str] | None = None,
     governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
     checkpoint_every: int = 0,
+    continuous_maintenance: bool = False,
 ) -> None:
     server = AmosHTTPServer(
         (host, port),
@@ -1773,6 +1785,7 @@ def serve(
         maintenance_processor_paths=maintenance_processor_paths,
         governance_principals=governance_principals,
         checkpoint_every=checkpoint_every,
+        continuous_maintenance=continuous_maintenance,
     )
     try:
         server.serve_forever()

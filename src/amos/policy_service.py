@@ -51,6 +51,7 @@ class PolicyService:
             store, "memory_policy_lock", threading.Lock()
         )
         self._memory_policy_running = False
+        self.online_publication = False
         self.distill_memories = mutations.distill_memories
         self._attach_search_index = indexes._attach_search_index
         self._rebuild_derived_indexes = indexes._rebuild_derived_indexes
@@ -436,12 +437,23 @@ class PolicyService:
                 rebuild_indexes
                 and maintenance["enabled"]
                 and maintenance["rebuild_indexes"]
+                and (force or not self.online_publication)
             ):
                 results["index"] = self._rebuild_derived_indexes(
                     graph_version=policy_event_graph_version,
                     publish_revision_offset=1,
                     rebuild_text_index=force,
                 )
+            elif (
+                rebuild_indexes and self.online_publication and maintenance["enabled"]
+                and maintenance["rebuild_indexes"]
+            ):
+                # Keep the maintenance policy's repair and pruning work on
+                # its existing schedule. Only CPU publication is independent.
+                results["text_repair"] = self._rebuild_derived_indexes(
+                    rebuild_text_index=False, repair_only=True,
+                )
+                execution_plan["publication_scheduled_separately"] = True
             if (
                 invalidate_packet_cache
                 and maintenance["enabled"]
@@ -2368,10 +2380,15 @@ class PolicyService:
             index_prune.get("atom_count")
         )
 
-        if compact_after is None:
+        independent_cleanup = (
+            self.online_publication and not force and not pressure_triggered
+            and cleanup.get("trigger") != "idle"
+        )
+        if compact_after is None or independent_cleanup:
             idempotency = {
                 "status": "skipped",
-                "reason": "idempotency_compaction_disabled",
+                "reason": "scheduled_separately" if independent_cleanup
+                else "idempotency_compaction_disabled",
                 "rows": 0,
             }
         else:
@@ -2622,7 +2639,9 @@ class PolicyService:
             "status": "skipped",
             "reason": "journal_compaction_disabled",
         }
-        if journal_policy.get("enabled", True):
+        if independent_cleanup and journal_policy.get("chunked", True):
+            journal_compaction["reason"] = "scheduled_separately"
+        elif journal_policy.get("enabled", True):
             try:
                 journal_compaction = self.store.compact_journal_segment(
                     chunked=journal_policy.get("chunked", True),

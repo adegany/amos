@@ -29,6 +29,68 @@ class Archive:
     keys: set[str]
 
 
+@dataclass
+class Prefix:
+    groups: list
+    depth: int
+    known_edges: list
+    compressed: int
+    uncompressed: int
+
+
+def extendable(conn, previous, events):
+    """Reuse verified v2 maps only for append and head-CAS projections.
+
+    Older v2 readers already merge map groups in order. An update to a
+    head can replace its entry and supersede its predecessor. Any removal,
+    general edit or access change instead requires a fresh materialization.
+    """
+    if previous is None or previous["codec"] != CODEC:
+        return None
+    for event in events:
+        payload = event["payload"]
+        if event["event_type"] == "storage_cleanup_run" and not any(
+            payload.get(k) for k in ("projected_atoms", "projected_edges", "tombstones")
+        ):
+            continue
+        if event["event_type"] not in {
+            "memory_transaction_committed", "evidence_captured", "atom_committed",
+            "memories_distilled", "memory_policy_run",
+        }:
+            return None
+        if any(a.get("deleted") for a in payload.get("projected_atoms", ())):
+            return None
+    manifest = previous["state_blob"]
+    if len(manifest) > MANIFEST_LIMIT or sha256(manifest).hexdigest() != previous["state_digest"]:
+        raise ValueError("journal manifest digest mismatch")
+    index = json.loads(manifest)
+    depth = index.get("depth", 0)
+    if index["events"] or depth >= 128 or len(manifest) > MANIFEST_LIMIT // 2:
+        return None
+    groups = []
+    known = None
+    uncompressed = compressed = 0
+    for kind, name, parts in index["groups"]:
+        check_deadline("journal_prefix")
+        if sum(length for _, length in parts) > GROUP_LIMIT:
+            raise ValueError("journal decode budget exceeded")
+        if name == "known_edge_ids":
+            if kind != "field" or known is not None:
+                raise ValueError("invalid journal known edge ids")
+            known = json.loads(b"".join(_read(conn, k, n)[0] for k, n in parts))
+            continue
+        for key, length in parts:
+            uncompressed += length
+            if uncompressed > TOTAL_LIMIT:
+                raise ValueError("journal decode budget exceeded")
+            # Check every inherited chunk before retiring the old fallback.
+            compressed += _read(conn, key, length)[1]
+        groups.append([kind, name, parts])
+    if not isinstance(known, list):
+        raise ValueError("missing journal known edge ids")
+    return Prefix(groups, depth + 1, known, compressed, uncompressed)
+
+
 def _read(conn, key, length):
     if not 0 < length <= PART_BYTES:
         raise ValueError("invalid journal chunk length")
@@ -53,12 +115,16 @@ def _read(conn, key, length):
     return raw, len(row[0])
 
 
-def _groups(value):
+def _groups(value, *, extending=False):
     if isinstance(value, list):
         for event in value:
             yield "event", event["event_id"], canonical_json(event).encode()
         return
     for section, mapping in sorted(value.items()):
+        if extending and section != "known_edge_ids":
+            if section != "schema" and mapping:
+                yield "map", section, canonical_json(mapping).encode()
+            continue
         if not isinstance(mapping, dict) or not mapping:
             yield "field", section, canonical_json(mapping).encode()
             continue
@@ -81,11 +147,29 @@ def _groups(value):
             yield "map", section, bytes(buf) + b"}"
 
 
-def stage(store, value, *, repair=False) -> Archive:
-    groups = []
-    keys = set()
-    uncompressed = compressed = 0
-    for kind, name, raw in _groups(value):
+def stage(store, value, *, repair=False, prefix=None) -> Archive:
+    groups = list(prefix.groups) if prefix else []
+    keys = {key for _, _, parts in groups for key, _ in parts}
+    uncompressed = prefix.uncompressed if prefix else 0
+    compressed = prefix.compressed if prefix else 0
+    pending = {}
+    buffered = 0
+
+    def flush():
+        # Compression and verification stay outside writer admission.
+        # Stage at most 32 chunks or one part's worth of encoded data.
+        if not pending:
+            return
+        statement = "INSERT INTO amos_journal_chunks VALUES(?,?) ON CONFLICT(digest) "
+        statement += "DO UPDATE SET payload=excluded.payload" if repair else "DO NOTHING"
+        with store.transaction(lane="maintenance") as conn:
+            conn.executemany(statement, ((k, v[0]) for k, v in pending.items()))
+        store.cooperative_maintenance_yield()
+        for key, (_, length) in pending.items():
+            _read(store.conn, key, length)
+        pending.clear()
+
+    for kind, name, raw in _groups(value, extending=prefix is not None):
         check_deadline("journal_stage")
         uncompressed += len(raw)
         if len(raw) > GROUP_LIMIT or uncompressed > TOTAL_LIMIT:
@@ -94,38 +178,32 @@ def stage(store, value, *, repair=False) -> Archive:
         for start in range(0, len(raw), PART_BYTES):
             part = raw[start : start + PART_BYTES]
             key = sha256(part).hexdigest()
-            try:
+            if key in pending:
+                size = len(pending[key][0])
+            elif not repair and store.conn.execute(
+                "SELECT 1 FROM amos_journal_chunks WHERE digest=?", (key,)
+            ).fetchone():
+                # Never silently repair corruption during normal publication.
                 _, size = _read(store.conn, key, len(part))
-            except ValueError:
-                # A normal publication must surface corruption. Only an explicit
-                # offline restore may replace a broken value of the same digest.
-                if (
-                    not repair
-                    and store.conn.execute(
-                        "SELECT 1 FROM amos_journal_chunks WHERE digest=?", (key,)
-                    ).fetchone()
-                ):
-                    raise
+            else:
                 encoded = zlib.compress(part, level=3)
                 if len(encoded) > COMPRESSED_LIMIT:
                     raise ValueError("compressed journal chunk too large")
-                with store.transaction(lane="maintenance") as conn:
-                    statement = "INSERT INTO amos_journal_chunks VALUES(?,?) ON CONFLICT(digest) "
-                    statement += (
-                        "DO UPDATE SET payload=excluded.payload"
-                        if repair
-                        else "DO NOTHING"
-                    )
-                    conn.execute(statement, (key, encoded))
-                store.cooperative_maintenance_yield()
-                _, size = _read(store.conn, key, len(part))
+                size = len(encoded)
+                if buffered + size > PART_BYTES or len(pending) >= 32:
+                    flush()
+                    buffered = 0
+                pending[key] = encoded, len(part)
+                buffered += size
             compressed += size
             parts.append([key, len(part)])
             keys.add(key)
         groups.append([kind, name, parts])
-    manifest = canonical_json(
-        {"events": isinstance(value, list), "groups": groups}
-    ).encode()
+    flush()
+    index = {"events": isinstance(value, list), "groups": groups}
+    if prefix:
+        index["depth"] = prefix.depth
+    manifest = canonical_json(index).encode()
     if len(manifest) > MANIFEST_LIMIT:
         raise ValueError("journal manifest too large")
     return Archive(

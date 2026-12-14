@@ -13,6 +13,42 @@ else:
     from write_workload import MIX
 
 
+def maintenance_problems(trial):
+    """Check progress during requests separately from automatic settling."""
+    problems = []
+    spec = trial["parameters"]
+    if trial.get("stopped"):
+        problems.append("stopped before completion")
+    if any(w["errors"] for w in trial.get("continuous", {}).values()):
+        problems.append("continuous worker failure")
+    samples = trial.get("samples") or []
+    if any(s["active"] != spec["atoms"] or not s["latent"] or s.get("missing")
+           for s in samples):
+        problems.append("lost feedback, active seeds or model during traffic")
+    if spec.get("continuous_maintenance"):
+        if len(samples) < 3 or any(
+            s["pending"] is None or not s["queues"] or s["input_age_s"] is None
+            for s in samples
+        ):
+            problems.append("insufficient live maintenance evidence")
+        if any((s["input_age_s"] or 0) > 30 or s.get("eligible_age_s", 0) > 30
+               for s in samples):
+            problems.append("live maintenance lag over 30 seconds")
+        if any(s["pending"] for s in samples) and len({s["published"] for s in samples}) < 2:
+            problems.append("model did not advance under load")
+        if samples and samples[-1]["revision"] > 1024 and not samples[-1]["compacted"]:
+            problems.append("journal did not advance under load")
+    if spec.get("settle_seconds"):
+        result = trial.get("automatic_settle", {})
+        if not result.get("caught_up") or result["seconds"] > 30 or trial.get("manual_drain"):
+            problems.append("automatic catch-up unverified")
+    elif spec["stress"]:
+        after = trial["manual_drain"].get("after")
+        if not after or any(q["catchup"] or q["capped"] for q in after.values()):
+            problems.append("maintenance catch-up unverified")
+    return problems
+
+
 def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
     problems = []
     ratios = {}
@@ -27,6 +63,7 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
         ("value_bytes", 16),
         ("write_trace", False),
         ("checkpoint_every", 0),
+        ("sample_seconds", 0),
     ):
         if old.get(field, default) != new.get(field, default):
             problems.append(f"unmatched {field}")
@@ -71,10 +108,7 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
             problems.append(f"{name} lacks latent vectors")
         if trial.get("model") and trial["model"]["pending_term_changes"] != 0:
             problems.append(f"{name} pending model inputs")
-        if spec["stress"]:
-            after = trial["manual_drain"].get("after")
-            if not after or any(q["catchup"] or q["capped"] for q in after.values()):
-                problems.append(f"{name} maintenance catch-up unverified")
+        problems.extend(f"{name} {reason}" for reason in maintenance_problems(trial))
     if baseline["latent_tokens"] != candidate["latent_tokens"]:
         problems.append("different latent counts")
     old_routes = baseline["milliseconds_including_failures"]

@@ -256,6 +256,10 @@ def _parser() -> argparse.ArgumentParser:
     http.add_argument("--host", default="127.0.0.1")
     http.add_argument("--port", type=int, default=8765)
     http.add_argument(
+        "--continuous-maintenance", action="store_true",
+        help="run independent model, journal and receipt workers (default off)",
+    )
+    http.add_argument(
         "--checkpoint-every", type=int, default=0,
         help="try an early passive WAL checkpoint every N writer admissions (default off)",
     )
@@ -486,6 +490,7 @@ def _serve(amos: Amos, args: argparse.Namespace) -> dict[str, Any]:
         args.port,
         db_path,
         checkpoint_every=args.checkpoint_every,
+        continuous_maintenance=args.continuous_maintenance,
         maintenance_processor_paths=args.maintenance_processor,
         governance_principals=parse_json_arg(args.governance_principals),
     )

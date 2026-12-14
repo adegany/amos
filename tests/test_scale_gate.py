@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from benchmarks.check_load import compare
+from benchmarks.check_load import compare, maintenance_problems
 
 
 def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
@@ -60,3 +60,32 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
     assert not report["pair_passed"] and report["rate_ratio"] is None
     assert "capture p95 missed 10x" in report["issues"]
     assert "candidate missing or invalid receipts" in report["issues"]
+
+
+def test_live_maintenance_must_progress_before_automatic_settle():
+    trial = {
+        "parameters": dict(atoms=80, continuous_maintenance=True, settle_seconds=30, stress=True),
+        "samples": [
+            dict(active=80, latent=300, pending=10, input_age_s=5, published=n,
+                 revision=n+100, compacted=n-10, queues={"journal": {}}, eligible_age_s=5)
+            for n in (200, 500, 1200)
+        ],
+        "automatic_settle": dict(caught_up=True, seconds=10),
+    }
+    assert not maintenance_problems(trial)
+    for key, value in [
+        ("latent", 0), ("active", 79), ("missing", 1), ("input_age_s", 31),
+        ("input_age_s", None), ("eligible_age_s", 35),
+    ]:
+        failed = deepcopy(trial)
+        failed["samples"][1][key] = value
+        assert maintenance_problems(failed)
+    assert maintenance_problems(dict(trial, stopped=["overloaded"]))
+    assert maintenance_problems(dict(trial, continuous={"journal": {"errors": 1}}))
+    assert maintenance_problems(dict(trial, manual_drain={"after": {}}))
+    assert maintenance_problems(dict(trial, automatic_settle={"caught_up": False}))
+    for key in ("compacted", "published"):
+        failed = deepcopy(trial)
+        for row in failed["samples"]:
+            row[key] = 0
+        assert maintenance_problems(failed)

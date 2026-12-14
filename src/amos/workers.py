@@ -14,6 +14,146 @@ from .errors import ValidationError
 from .service import Amos
 
 
+class ContinuousMaintenance:
+    """Independently pace derived publications and bounded storage work.
+
+    Each lane owns a service and connection. No canonical lifecycle changes,
+    pressure retention overrides or forced policy runs originate here.
+    """
+
+    def __init__(self, factory, admission):
+        self._admission = admission
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._services = {}
+        self._threads = {}
+        self._stats = {}
+        try:
+            for name in ("model", "journal", "idempotency"):
+                self._services[name] = factory()
+                self._stats[name] = dict(
+                    runs=0, completed=0, errors=0, deferred=0,
+                    stale=0, running=False, last_ms=0, max_ms=0,
+                )
+                self._threads[name] = threading.Thread(
+                    name="amos-continuous-" + name, target=self._loop,
+                    args=(name,), daemon=True,
+                )
+        except BaseException:
+            for service in self._services.values():
+                service.close()
+            raise
+
+    def start(self):
+        for thread in self._threads.values():
+            thread.start()
+
+    def stop(self):
+        self._stop.set()
+        for thread in self._threads.values():
+            thread.join()
+        for service in self._services.values():
+            service.close()
+
+    def status(self):
+        with self._lock:
+            return {k: dict(v) for k, v in self._stats.items()}
+
+    def _allowed(self):
+        return not self._stop.is_set() and self._admission().get("allowed", False)
+
+    def _loop(self, name):
+        service = self._services[name]
+        service.store.set_write_lane("maintenance")
+        stats = self._stats[name]
+        delay = 0.25
+        while not self._stop.wait(delay):
+            start = time.monotonic()
+            with self._lock:
+                stats["running"] = True
+            delay = 0.5 if name == "model" else 0.25
+            try:
+                status, count = self._step(name, service)
+                with self._lock:
+                    if status in ("deferred", "stale"):
+                        stats[status] += 1
+                    if count or status == "stale":
+                        elapsed = round(1000 * (time.monotonic() - start), 2)
+                        stats["runs"] += 1
+                        stats["completed"] += count
+                        stats["last_ms"] = elapsed
+                        stats["max_ms"] = max(stats["max_ms"], elapsed)
+                if count and name != "model":
+                    delay = 0.04
+            except Exception as exc:
+                with self._lock:
+                    stats["errors"] += 1
+                    stats["last_error"] = type(exc).__name__
+                delay = 2.0
+            finally:
+                with self._lock:
+                    stats["running"] = False
+
+    def _step(self, name, service):
+        if not self._allowed():
+            return "deferred", 0
+        policy = service.memory_policy()
+        if not policy["enabled"]:
+            return "disabled", 0
+
+        def allowed():
+            return self._allowed() and service.memory_policy() == policy
+
+        store = service.store
+        if name == "model":
+            options = policy["maintenance"]
+            if not (options["enabled"] and options["rebuild_indexes"]):
+                return "disabled", 0
+            result = service.indexes._rebuild_derived_indexes(
+                rebuild_text_index=False, online=True, can_publish=allowed,
+            )
+            return result["status"], int(
+                result["status"] == "rebuilt" or result.get("published_partial_progress", False)
+            )
+        cleanup = policy["storage_cleanup"]
+        if not cleanup["enabled"] or cleanup["trigger"] == "idle":
+            return "disabled", 0
+        if name == "idempotency":
+            age = cleanup["compact_idempotency_after_seconds"]
+            limit = min(cleanup["max_idempotency_compactions_per_tick"], cleanup["write_batch_size"])
+            if age is None or not limit:
+                return "disabled", 0
+            result = store.compact_idempotency_responses(
+                older_than=service.policy._iso_before_seconds(age),
+                max_rows=limit, can_publish=allowed,
+            )
+            return result["status"], result["rows"]
+
+        spec = cleanup["journal_compaction"]
+        if not spec["enabled"] or not spec["chunked"]:
+            return "disabled", 0
+        queue = service.policy._queue_pressure(cleanup, False)["journal"]
+        if queue["rows"] < min(1024, spec["min_events_per_segment"]):
+            return "idle", 0
+        # Coalesce small bursts. Bound the oldest eligible event's wait
+        # even on a busy store whose normal cleanup only runs when idle.
+        if not (queue["catchup"] or queue["capped"] or queue["oldest_age_seconds"] >= 5):
+            return "idle", 0
+        result = store.compact_journal_segment(
+            max_segment_bytes=spec["max_segment_bytes"],
+            max_events=spec["max_events_per_segment"],
+            min_events=spec["min_events_per_segment"],
+            retain_tail_events=spec["retain_tail_events"],
+            retain_snapshots=max(2, spec["retain_snapshots"]),
+            retain_full_segments=spec["retain_full_segments"],
+            incremental=True,
+            can_publish=allowed,
+        )
+        if result["status"] == "error":
+            raise RuntimeError(result["reason"])
+        return result["status"], result.get("compacted_event_count", 0)
+
+
 class PassiveCheckpointWorker:
     """Optional early WAL work on a dedicated connection, never on a request.
 

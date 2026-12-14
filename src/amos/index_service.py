@@ -542,6 +542,9 @@ class IndexService:
         graph_version: int | None = None,
         publish_revision_offset: int = 0,
         rebuild_text_index: bool = True,
+        online: bool = False,
+        repair_only: bool = False,
+        can_publish: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         requested_graph_version = (
             graph_version if graph_version is not None else self.store.graph_version()
@@ -558,7 +561,11 @@ class IndexService:
             "remove_stale_from_hot_index", True
         )
         with self.store.read_snapshot():
-            if rebuild_text_index or not any(
+            if online:
+                # The regular policy owns repair and stale/archived pruning.
+                # Foreground mutations maintain the text index transactionally.
+                planned_atom_ids = []
+            elif rebuild_text_index or not any(
                 index["index_name"] == "semantic_lexical_vectors"
                 for index in self.store.list_derived_index_metadata()
             ):
@@ -590,7 +597,9 @@ class IndexService:
             self.store.cooperative_maintenance_yield()
 
         pruned_index = {"status": "skipped", "reason": "storage_cleanup_disabled"}
-        if cleanup.get("enabled", True):
+        if online:
+            pruned_index = {"status": "skipped", "reason": "scheduled_separately"}
+        elif cleanup.get("enabled", True):
             lifecycle_states: list[str] = []
             if cleanup.get("remove_archived_from_hot_index", True):
                 lifecycle_states.append("archived")
@@ -637,6 +646,11 @@ class IndexService:
                 if pruned_atoms < prune_batch_size:
                     break
 
+        if repair_only:
+            return {
+                "status": "completed", "rebuilt_atom_count": rebuilt_atoms,
+                "write_batch_count": write_batch_count, "hot_index_prune": pruned_index,
+            }
         config = digest(
             [
                 maintenance.get("rebuild_lsa", True),
@@ -647,8 +661,10 @@ class IndexService:
             ]
         )
         with self.store.read_snapshot():
+            input_at = utc_now()
             build_revision = self.store.memory_revision()
             epoch = self.store.text_epoch()
+            head_removals, visibility = self.store.model_fences()
             previous = self.store.published_model()
             if (
                 not rebuild_text_index
@@ -690,26 +706,37 @@ class IndexService:
             background=not rebuild_text_index,
         )
         fingerprint = digest([config, documents, frequencies, lsa.get("vectors")])
+        encoded = self.store.encode_token_vectors(lsa.get("vectors") or {})
 
         with self.store.transaction() as conn:
             publish_revision = self.store.memory_revision()
             delta = self.store.text_epoch() - epoch
             same_model = previous == self.store.published_model()
-            # Each term insertion or removal increments epoch. A positive
-            # delta equal to net growth proves there were no removals.
-            # On a busy append-only store advance to the pinned input
-            # revision, explicitly stale, instead of starving publication.
+            # Every term edit increments epoch. Subtract net growth to
+            # count removals twice. Only the online path may additionally
+            # tolerate terms removed by successful head CAS transactions.
+            # All inputs remain frozen at the earlier revision. Never mix
+            # frequencies at publication time with older latent vectors.
+            removed, current_visibility = self.store.model_fences()
+            safe_removals = removed - head_removals if online else 0
+            growth = self.store.atom_text_index_count() - token_count
             advancing = (
                 not rebuild_text_index
                 and same_model
-                and previous is not None
-                and previous["epoch"] < epoch
+                and (previous["epoch"] < epoch if previous else online)
                 and delta > 0
-                and delta == self.store.atom_text_index_count() - token_count
+                and safe_removals >= 0
+                and delta - growth == 2 * safe_removals
                 and bool(lsa.get("vectors"))
             )
             published_lsa = dict(lsa)
-            if not same_model or (delta != 0 and not advancing):
+            if (
+                not same_model
+                or visibility != current_visibility
+                or (delta != 0 and not advancing)
+                or (online and self.memory_policy() != policy)
+                or (can_publish is not None and not can_publish())
+            ):
                 # Never wipe a good model or give mixed inputs a new revision.
                 return {
                     "status": "stale",
@@ -747,6 +774,8 @@ class IndexService:
                 documents,
                 frequencies,
             )
+            self.store._set_meta(conn, "model_input_at", input_at)
+            self.store._set_meta(conn, "model_published_at", utc_now())
             published_lsa["input_fingerprint"] = fingerprint
             # Packet keys include the publication fingerprint. Leave eviction
             # to the bounded normal retirement path.
@@ -754,9 +783,7 @@ class IndexService:
                 conn,
                 graph_version=published_graph_version,
                 dimensions=int(published_lsa.get("dimensions", 0) or 0),
-                vectors=published_lsa.get("vectors", {})
-                if isinstance(published_lsa.get("vectors"), Mapping)
-                else {},
+                encoded=encoded,
             )
             lexical = self.store.upsert_derived_index_metadata(
                 conn,
@@ -809,7 +836,7 @@ class IndexService:
             )
         # Shared HTTP lanes can reuse prepared vectors. Keep warming bounded
         # and independent of the publication transaction and stop on drift.
-        if not rebuild_text_index:
+        if not rebuild_text_index and not online:
             self.prime_vectors()
         return {
             "status": "stale" if advancing else "rebuilt",

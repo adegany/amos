@@ -158,6 +158,7 @@ class _SharedSQLiteRuntime:
     writer: _FairWriteCoordinator = field(default_factory=_FairWriteCoordinator)
     schema_lock: threading.Lock = field(default_factory=threading.Lock)
     memory_policy_lock: threading.Lock = field(default_factory=threading.Lock)
+    journal_lock: threading.Lock = field(default_factory=threading.Lock)
     activity_lock: threading.Lock = field(default_factory=threading.Lock)
     last_foreground_activity_at: str = field(default_factory=utc_now)
     references: int = 0
@@ -623,6 +624,23 @@ class SQLiteStore:
                 fingerprint TEXT NOT NULL, config TEXT NOT NULL,
                 documents INTEGER NOT NULL, frequencies TEXT NOT NULL
             );
+            -- A head can be superseded and then deleted/restricted during the
+            -- same solve. The second change may remove no additional terms.
+            CREATE TRIGGER IF NOT EXISTS amos_model_visibility
+            AFTER UPDATE OF deleted, scope, access_policy, payload, lifecycle_state ON amos_atoms
+            WHEN OLD.deleted<>NEW.deleted OR OLD.scope<>NEW.scope
+              OR OLD.access_policy<>NEW.access_policy OR OLD.payload<>NEW.payload
+              OR (OLD.lifecycle_state<>NEW.lifecycle_state
+                  AND NEW.lifecycle_state IN ('archived','deleted'))
+            BEGIN
+                INSERT INTO amos_meta(key,value) VALUES('model_visibility_epoch','1')
+                ON CONFLICT(key) DO UPDATE SET value=value+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS amos_model_purge AFTER DELETE ON amos_atoms
+            BEGIN
+                INSERT INTO amos_meta(key,value) VALUES('model_visibility_epoch','1')
+                ON CONFLICT(key) DO UPDATE SET value=value+1;
+            END;
             CREATE TRIGGER IF NOT EXISTS amos_token_insert
             AFTER INSERT ON amos_atom_text_index BEGIN
                 INSERT INTO amos_term_counts VALUES(NEW.token,1)
@@ -1702,6 +1720,7 @@ class SQLiteStore:
         *,
         older_than: str,
         max_rows: int,
+        can_publish=None,
     ) -> dict[str, Any]:
         max_rows = max(0, int(max_rows))
         if max_rows <= 0:
@@ -1769,6 +1788,8 @@ class SQLiteStore:
         rows.close()
         if prepared:
             with self.transaction(lane="maintenance") as writer:
+                if can_publish is not None and not can_publish():
+                    return {"status": "deferred", "rows": 0}
                 compacted = writer.executemany(
                     """UPDATE amos_idempotency SET response_json=?, compacted=1
                        WHERE actor=? AND idempotency_key=? AND payload_digest=?
@@ -2059,11 +2080,10 @@ class SQLiteStore:
                 "atom_count": 0,
             }
         query = f"""
-            SELECT DISTINCT i.atom_id
-            FROM amos_atom_text_index i
-            JOIN amos_atoms a ON a.id = i.atom_id
-            WHERE {' OR '.join(predicates)}
-            ORDER BY i.atom_id ASC
+            SELECT a.id AS atom_id FROM amos_atoms a
+            WHERE ({' OR '.join(predicates)})
+              AND EXISTS (SELECT 1 FROM amos_atom_text_index i WHERE i.atom_id=a.id)
+            ORDER BY a.id ASC
             """
         if max_atoms is not None:
             query += " LIMIT ?"
@@ -2327,6 +2347,28 @@ class SQLiteStore:
     def text_epoch(self) -> int:
         return self.conn.execute("SELECT epoch FROM amos_text_stats").fetchone()[0]
 
+    def supersede_heads(self, conn, atoms):
+        """Account only for terms withdrawn by a validated head transition."""
+        if not atoms:
+            return
+        before = self.atom_text_index_count()
+        for atom in atoms:
+            if atom["lifecycle_state"] != "superseded" or atom.get("deleted"):
+                raise ValueError("expected a superseded head")
+            self.replace_atom(conn, atom)
+        removed = before - self.atom_text_index_count()
+        if removed:
+            conn.execute(
+                "INSERT INTO amos_meta(key,value) VALUES('model_head_removals',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=value+excluded.value", (removed,)
+            )
+
+    def model_fences(self):
+        return (
+            int(self.get_meta("model_head_removals") or 0),
+            int(self.get_meta("model_visibility_epoch") or 0),
+        )
+
     def published_model(self):
         return self.conn.execute(
             "SELECT graph_version,epoch,fingerprint,config FROM amos_search_model"
@@ -2347,6 +2389,8 @@ class SQLiteStore:
         return {
             "generation": model["fingerprint"] if model else None,
             "published_graph_version": model["graph_version"] if model else None,
+            "input_at": self.get_meta("model_input_at") if model else None,
+            "published_at": self.get_meta("model_published_at") if model else None,
             "pending_term_changes": epoch - model["epoch"]
             if model and model["epoch"] >= 0
             else None,
@@ -3457,25 +3501,35 @@ class SQLiteStore:
         )
         return record
 
+    @staticmethod
+    def encode_token_vectors(vectors: Mapping[str, Sequence[float]]) -> list[tuple[str, str]]:
+        return [
+            (str(token), canonical_json([round(float(value), 8) for value in vector]))
+            for token, vector in sorted(vectors.items())
+        ]
+
     def replace_token_latent_vectors(
         self,
         conn: sqlite3.Connection,
         *,
         graph_version: int,
         dimensions: int,
-        vectors: Mapping[str, Sequence[float]],
+        vectors: Mapping[str, Sequence[float]] | None = None,
+        encoded: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
+        if encoded is None:
+            encoded = self.encode_token_vectors(vectors or {})
         conn.execute("DELETE FROM amos_token_latent_vectors")
         updated_at = utc_now()
         rows = [
             (
-                str(token),
+                token,
                 int(graph_version),
                 int(dimensions),
-                canonical_json([round(float(value), 8) for value in vector]),
+                vector,
                 updated_at,
             )
-            for token, vector in sorted(vectors.items())
+            for token, vector in encoded
         ]
         if rows:
             conn.executemany(
@@ -3969,7 +4023,34 @@ class SQLiteStore:
                 or head != self.last_event_hash()
             ):
                 raise ValueError("recovery failed to reach current journal head")
-        archive = journal_chunks.stage(self, restored["state"], repair=True)
+        archive = None
+        # Even if the latest manifest itself is damaged, its digest and the
+        # previous pinned generation identify the exact layout to reproduce.
+        with self.read_snapshot():
+            previous = self.conn.execute(
+                "SELECT * FROM amos_journal_snapshots ORDER BY through_graph_version "
+                "DESC LIMIT 1 OFFSET 1"
+            ).fetchone()
+            segment = self.conn.execute(
+                "SELECT segment_id FROM amos_journal_segments WHERE end_graph_version=?",
+                (version,),
+            ).fetchone()
+            selected = self.journal_segment_events(segment[0]) if segment else None
+            prefix = (
+                journal_chunks.extendable(self.conn, previous, selected)
+                if selected and previous and selected[0]["graph_version"]
+                == previous["through_graph_version"] + 1 else None
+            )
+        if prefix:
+            delta = replay_events(
+                selected, initial_state={"known_edge_ids": prefix.known_edges},
+                migrated_edge_derivation=migrated_edge_derivation,
+            )
+            archive = journal_chunks.stage(
+                self, serializable_replay_state(delta), prefix=prefix, repair=True,
+            )
+        if not archive or archive.checksum != expected["state_digest"]:
+            archive = journal_chunks.stage(self, restored["state"], repair=True)
         if archive.checksum != expected["state_digest"]:
             raise ValueError("reconstructed snapshot does not match published digest")
         with self.transaction(lane="maintenance") as conn:
@@ -3987,7 +4068,8 @@ class SQLiteStore:
                 "WHERE snapshot_id=?",
                 (archive.manifest, archive.compressed, owner),
             )
-            self.latest_journal_snapshot()
+            if self.latest_journal_snapshot()["state"] != restored["state"]:
+                raise ValueError("restored state differs from full replay")
         return {
             "status": "restored",
             "snapshot_id": owner,
@@ -4294,6 +4376,17 @@ class SQLiteStore:
         return archived + events
 
     def compact_journal_segment(
+        self, **options,
+    ) -> dict[str, Any]:
+        # A second local compactor must not collect staged, unpinned chunks.
+        if not self._runtime.journal_lock.acquire(blocking=False):
+            return {"status": "skipped", "reason": "journal_compactor_busy"}
+        try:
+            return self._compact_journal_segment(**options)
+        finally:
+            self._runtime.journal_lock.release()
+
+    def _compact_journal_segment(
         self,
         *,
         max_events: int = 512,
@@ -4303,6 +4396,8 @@ class SQLiteStore:
         retain_full_segments: int = 2,
         chunked: bool = True,
         max_segment_bytes: int = 64 * 1024 * 1024,
+        can_publish=None,
+        incremental: bool = False,
     ) -> dict[str, Any]:
         max_events = max(1, int(max_events))
         min_events = max(1, min(max_events, int(min_events)))
@@ -4326,12 +4421,16 @@ class SQLiteStore:
                     "live_event_count": int(live_count_row["count"] or 0),
                     "retain_tail_events": retain_tail_events,
                 }
-            # Decode retained state only when this snapshot has a compactable tail.
-            prior_snapshot = self.latest_journal_snapshot()
+            prior_row = self.conn.execute(
+                "SELECT * FROM amos_journal_snapshots ORDER BY through_graph_version "
+                "DESC LIMIT 1"
+            ).fetchone()
+            prior_snapshot = dict(prior_row) if prior_row else None
             # Only decode older segments whose payloads will actually be pruned.
-            retained = [
-                s for s in self.list_journal_segments() if s["payload_retained"]
-            ]
+            retained = self.conn.execute(
+                "SELECT segment_id FROM amos_journal_segments "
+                "WHERE payload_retained=1 ORDER BY start_graph_version"
+            ).fetchall()
             retiring = max(0, len(retained) + 1 - retain_full_segments)
             retained_segment_events = {
                 str(segment["segment_id"]): self.journal_segment_events(
@@ -4381,11 +4480,19 @@ class SQLiteStore:
                     "expected_start_graph_version": expected_start,
                     "actual_start_graph_version": actual_start,
                 }
-            base_state = (
-                prior_snapshot["state"]
-                if prior_snapshot is not None
-                else empty_replay_state()
+            prefix = (
+                journal_chunks.extendable(self.conn, prior_snapshot, selected)
+                if incremental and chunked else None
             )
+            if prefix:
+                base_state = {"known_edge_ids": prefix.known_edges}
+            elif prior_snapshot:
+                base_state = self._decode_journal_blob(
+                    prior_snapshot["state_blob"], codec=prior_snapshot["codec"],
+                    expected_digest=prior_snapshot["state_digest"],
+                )
+            else:
+                base_state = empty_replay_state()
 
         expected_previous = (
             str(prior_snapshot["through_event_hash"])
@@ -4408,7 +4515,7 @@ class SQLiteStore:
         if chunked:
             codec = journal_chunks.CODEC
             events_archive = journal_chunks.stage(self, selected)
-            state_archive = journal_chunks.stage(self, snapshot_state)
+            state_archive = journal_chunks.stage(self, snapshot_state, prefix=prefix)
             events_blob, state_blob = events_archive.manifest, state_archive.manifest
             events_bytes, state_bytes = (
                 events_archive.uncompressed,
@@ -4456,6 +4563,8 @@ class SQLiteStore:
         ]
 
         with self.transaction(lane="maintenance") as conn:
+            if can_publish is not None and not can_publish():
+                return {"status": "deferred", "reason": "admission_changed"}
             current_snapshot = conn.execute(
                 """
                 SELECT through_graph_version

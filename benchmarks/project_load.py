@@ -11,6 +11,7 @@ import json
 import math
 import resource
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -30,6 +31,59 @@ else:
 
 SCOPE = {"system": "cogito", "namespace": "load-test"}
 READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
+
+
+def sample_maintenance(service, server, start):
+    """Observe one consistent point in the live store, without requesting work."""
+    store = service.store
+    with store.read_snapshot():
+        model = store.model_readiness() if hasattr(store, "model_readiness") else None
+        revision = store.graph_version()
+        latest = store.conn.execute(
+            "SELECT max(through_graph_version) FROM amos_journal_snapshots"
+        ).fetchone()[0] or 0
+        cleanup = service.memory_policy()["storage_cleanup"]
+        queues = (
+            service.policy._queue_pressure(cleanup, False)
+            if hasattr(service.policy, "_queue_pressure") else {}
+        )
+        pending = model["pending_term_changes"] if model else None
+        spec = cleanup["journal_compaction"]
+        ages = []
+        if queues:
+            if revision - latest >= spec["retain_tail_events"] + spec["min_events_per_segment"]:
+                ages.append(queues["journal"]["oldest_age_seconds"] or 0)
+            ages.append((queues["idempotency"]["oldest_age_seconds"] or 0)
+                        - (cleanup.get("compact_idempotency_after_seconds") or 0))
+        current = {
+            "eligible_age_s": max([0, *ages]),
+            "elapsed_s": round(time.monotonic() - start, 3),
+            "revision": revision,
+            "published": model["published_graph_version"] if model else None,
+            "pending": pending,
+            "input_age_s": service.temporal._seconds_since(model.get("input_at"))
+            if model and pending else 0,
+            "latent": model["latent_tokens"] if model else len(store.list_token_latent_vectors()),
+            "compacted": latest,
+            "live": revision - latest,
+            "queues": queues,
+            "active": store.conn.execute(
+                "SELECT count(*) FROM amos_atoms WHERE id LIKE 'item-%' "
+                "AND lifecycle_state='active' AND deleted=0"
+            ).fetchone()[0],
+        }
+    current["workers"] = server.continuous.status() if getattr(server, "continuous", None) else {}
+    return current
+
+
+def caught_up(sample, cleanup):
+    spec = cleanup["journal_compaction"]
+    queues = sample["queues"]
+    return (
+        sample["pending"] == 0 and sample["latent"] > 0
+        and bool(queues) and not queues["idempotency"]["rows"]
+        and sample["live"] < spec["retain_tail_events"] + spec["min_events_per_segment"]
+    )
 
 
 def seed(
@@ -156,7 +210,13 @@ def run(args):
             args.hot_limit,
         )
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
+        if args.continuous_maintenance:
+            options["continuous_maintenance"] = True
         server = AmosHTTPServer(("127.0.0.1", 0), str(path), **options)
+        monitor = Amos(path) if args.sample_seconds or args.settle_seconds else None
+        samples = []
+        settle = {}
+        stopped = []
         wire = Counter()
         wire_lock = threading.Lock()
 
@@ -410,17 +470,55 @@ def run(args):
         try:
             peak_wait = peak_wal = 0
             next_tick = time.monotonic() + 5
+            next_sample = time.monotonic() + args.sample_seconds
+            verified_packets = set()
             with ThreadPoolExecutor(max_workers=args.clients) as pool:
                 start = time.monotonic()
                 futures = deque()
                 max_pending = 0
                 for n in range(args.calls):
                     scheduled = start + n / args.rate
-                    if n % 100 == 0 and shutil.disk_usage(tmp).free < 2**30:
-                        raise RuntimeError("Disk stop limit")
+                    if n % 100 == 0 and (
+                        shutil.disk_usage(tmp).free < 8 * 2**30
+                        or sum(p.stat().st_size for p in Path(tmp).glob("*.db*") if p.exists())
+                        > 8 * 2**30
+                    ):
+                        stopped.append("private fixture disk limit")
+                        break
                     time.sleep(max(0, scheduled - time.monotonic()))
                     while futures and futures[0].done():
                         collect(futures.popleft())
+                    if args.sample_seconds and scheduled >= next_sample:
+                        sample = sample_maintenance(monitor, server, start)
+                        sample["uncollected"] = len(futures)
+                        sample["failures"] = sum(failures.values())
+                        sample["wal_bytes"] = peak_wal
+                        unique = packets - verified_packets
+                        sample["missing"] = sum(
+                            monitor.store.get_packet_feedback_receipt(p) is None for p in unique
+                        )
+                        verified_packets.update(unique)
+                        samples.append(sample)
+                        next_sample += args.sample_seconds
+                        print(json.dumps(sample, sort_keys=True), file=sys.stderr, flush=True)
+                        if args.stop_on_failure:
+                            if sample["missing"] or failures:
+                                stopped.append("lost feedback or failed request")
+                            if sample["active"] != args.atoms or not sample["latent"]:
+                                stopped.append("changed seed lifecycle or lost latent model")
+                            if any(w["errors"] for w in sample["workers"].values()):
+                                stopped.append("maintenance error")
+                            if len(samples) >= 3 and all(
+                                (s["input_age_s"] or 0) > 30 or s["eligible_age_s"] > 30
+                                for s in samples[-3:]
+                            ):
+                                stopped.append("persistent maintenance backlog")
+                            if len(samples) >= 3 and all(
+                                s["uncollected"] > args.clients for s in samples[-3:]
+                            ):
+                                stopped.append("persistent client backlog")
+                            if stopped:
+                                break
                     peak_wait = max(
                         peak_wait, server.amos.store.writer_status()["waiting"]
                     )
@@ -441,7 +539,23 @@ def run(args):
             used_cpu = time.process_time() - cpu
             writer = server.amos.store.writer_status()
             cache = server.vector_model_snapshots
+            if monitor:
+                final = sample_maintenance(monitor, server, start)
+                samples.append(final)
+                if args.settle_seconds:
+                    cleanup = monitor.memory_policy()["storage_cleanup"]
+                    until = time.monotonic() + args.settle_seconds
+                    last = final
+                    while time.monotonic() < until and not caught_up(last, cleanup):
+                        time.sleep(0.2)
+                        last = sample_maintenance(monitor, server, start)
+                    settle = {
+                        "after": last, "caught_up": caught_up(last, cleanup),
+                        "seconds": round(last["elapsed_s"] - final["elapsed_s"], 3),
+                    }
         finally:
+            if monitor:
+                monitor.close()
             if trace:
                 trace.close()
             writes.close()
@@ -465,7 +579,7 @@ def run(args):
                     "WHERE id LIKE 'item-%' GROUP BY lifecycle_state"
                 )
             )
-            if args.stress and model:
+            if args.stress and model and not args.settle_seconds and not stopped:
                 # Report pre-drain state and explicit catch-up separately.
                 cleanup = service.memory_policy()["storage_cleanup"]
                 drain["before"] = service.policy._queue_pressure(cleanup, False)
@@ -519,6 +633,10 @@ def run(args):
 
             return {
                 "parameters": vars(args),
+                "samples": samples,
+                "stopped": stopped,
+                "automatic_settle": settle,
+                "continuous": server.continuous.status() if getattr(server, "continuous", None) else {},
                 "decay_limits": {
                     k: v
                     for k, v in service.memory_policy()["decay"].items()
@@ -549,8 +667,8 @@ def run(args):
                 - worker_cpu.ru_utime
                 - worker_cpu.ru_stime,
                 "worker_peak_rss_kib": children.ru_maxrss,
-                "successful_per_s": (args.calls - sum(failures.values()))
-                / max(elapsed, args.calls / args.rate),
+                "successful_per_s": (sum(map(len, timings.values())) - sum(failures.values()))
+                / max(1e-9, elapsed, sum(map(len, timings.values())) / args.rate),
                 "milliseconds_including_failures": {
                     k: stats(v) for k, v in timings.items()
                 },
@@ -581,6 +699,11 @@ if __name__ == "__main__":
     parser.add_argument("--mix", default="", help="comma-separated route names")
     parser.add_argument("--value-bytes", type=int, default=16, help="ASCII bytes per put")
     parser.add_argument("--write-trace", action="store_true")
+    parser.add_argument("--continuous-maintenance", action="store_true")
+    parser.add_argument("--sample-seconds", type=int, default=0)
+    parser.add_argument("--settle-seconds", type=int, default=0,
+                        help="allow automatic catch-up, never run a manual drain")
+    parser.add_argument("--stop-on-failure", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=0,
                         help="experiment with PASSIVE checkpoints every N writer admissions")
     parser.add_argument("--unpooled-writes", action="store_true")
@@ -603,6 +726,10 @@ if __name__ == "__main__":
         help="accelerate maintenance on the private fixture",
     )
     args = parser.parse_args()
+    if min(args.sample_seconds, args.settle_seconds) < 0 or (
+        args.stop_on_failure and not args.sample_seconds
+    ):
+        parser.error("use nonnegative intervals and enable sampling for stop-on-failure")
     if args.segment_events < 8 or any(
         limit is not None and limit < 1 for limit in (args.hot_limit, args.active_limit)
     ):

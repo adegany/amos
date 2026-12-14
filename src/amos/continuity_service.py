@@ -884,8 +884,7 @@ class ContinuityService:
             )
             for item in prepared_evidence:
                 self.store.insert_evidence(conn, item, event["event_id"])
-            for atom in superseded_atoms:
-                self.store.replace_atom(conn, atom)
+            self.store.supersede_heads(conn, superseded_atoms)
             for atom in prepared:
                 self.store.insert_atom(conn, atom)
             for edge in projected_edges:
