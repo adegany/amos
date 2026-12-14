@@ -1,0 +1,93 @@
+{
+  "cache_hits": null,
+  "cache_misses": null,
+  "commit_checks": 12,
+  "counts": {
+    "compact_packets": 0,
+    "feedback_reads": 28,
+    "refresh": 4,
+    "resident": 45,
+    "truncated": 12
+  },
+  "cpu_s": 36.604555988,
+  "elapsed_s": 75.71487752901157,
+  "failures": {},
+  "invalid_commits": 0,
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 99,
+  "maintenance_errors": 0,
+  "maintenance_runs": 1,
+  "manual_drain": {},
+  "max_uncollected": 2,
+  "milliseconds_including_failures": {
+    "capture": {
+      "n": 4,
+      "p50": 1.842,
+      "p95": 1.956,
+      "p99": 1.956
+    },
+    "exact": {
+      "n": 8,
+      "p50": 3.162,
+      "p95": 116.592,
+      "p99": 116.592
+    },
+    "frame": {
+      "n": 4,
+      "p50": 1783.942,
+      "p95": 1858.929,
+      "p99": 1858.929
+    },
+    "packet": {
+      "n": 4,
+      "p50": 468.366,
+      "p95": 474.737,
+      "p99": 474.737
+    },
+    "page": {
+      "n": 4,
+      "p50": 3642.59,
+      "p95": 13714.626,
+      "p99": 13714.626
+    },
+    "scoped": {
+      "n": 4,
+      "p50": 186.598,
+      "p95": 189.275,
+      "p99": 189.275
+    },
+    "transition": {
+      "n": 4,
+      "p50": 8.823,
+      "p95": 22.96,
+      "p99": 22.96
+    }
+  },
+  "missing_receipts": 0,
+  "model": null,
+  "packet_ids": 25,
+  "parameters": {
+    "atoms": 80,
+    "calls": 32,
+    "clients": 4,
+    "mix": "",
+    "rate": 0.5,
+    "stress": false,
+    "words": 64
+  },
+  "peak_rss_kib": 56076,
+  "peak_wal_bytes": 2587392,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 99,
+  "successful_per_s": 0.4226382059158532,
+  "wire": {
+    "request_body_bytes": 70882,
+    "response_bytes": 610281,
+    "responses": 56
+  },
+  "worker_cpu_s": 0,
+  "worker_peak_rss_kib": 0,
+  "writer_lanes": null
+}

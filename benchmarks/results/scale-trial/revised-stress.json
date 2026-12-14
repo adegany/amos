@@ -1,0 +1,181 @@
+{
+  "cache_hits": 11415,
+  "cache_misses": 487,
+  "commit_checks": 90,
+  "counts": {
+    "compact_packets": 0,
+    "feedback_reads": 450,
+    "resident": 728,
+    "truncated": 90
+  },
+  "cpu_s": 6.908255123,
+  "elapsed_s": 65.84785912200459,
+  "failures": {},
+  "invalid_commits": 0,
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 9,
+  "maintenance_errors": 0,
+  "maintenance_runs": 13,
+  "manual_drain": {
+    "after": {
+      "idempotency": {
+        "bytes": 0,
+        "capped": false,
+        "catchup": false,
+        "oldest": null,
+        "oldest_age_seconds": 0,
+        "rows": 0
+      },
+      "journal": {
+        "bytes": 451,
+        "capped": false,
+        "catchup": false,
+        "oldest": "2026-12-14T17:13:47.202054Z",
+        "oldest_age_seconds": 12,
+        "rows": 1
+      }
+    },
+    "before": {
+      "idempotency": {
+        "bytes": 57344,
+        "capped": false,
+        "catchup": true,
+        "oldest": "2026-12-14T17:13:38.402261Z",
+        "oldest_age_seconds": 14,
+        "rows": 16
+      },
+      "journal": {
+        "bytes": 27485,
+        "capped": false,
+        "catchup": true,
+        "oldest": "2026-12-14T17:13:39.003685Z",
+        "oldest_age_seconds": 14,
+        "rows": 15
+      }
+    },
+    "policy_status": "completed",
+    "rebuild_s": 0.0006612500001210719,
+    "refreshed_model": {
+      "generation": "44fd7a5d0f2080a1ebc6e33920318d75d82f6e3b2cf58ae1b45291a477cbcd77",
+      "latent_tokens": 300,
+      "mode": "full",
+      "pending_term_changes": 0,
+      "published_graph_version": 234
+    }
+  },
+  "max_uncollected": 1,
+  "milliseconds_including_failures": {
+    "batch": {
+      "n": 30,
+      "p50": 15.303,
+      "p95": 23.898,
+      "p99": 27.419
+    },
+    "capture": {
+      "n": 30,
+      "p50": 1.788,
+      "p95": 2.783,
+      "p99": 3.293
+    },
+    "evidence": {
+      "n": 30,
+      "p50": 1.855,
+      "p95": 2.487,
+      "p99": 2.857
+    },
+    "exact": {
+      "n": 60,
+      "p50": 2.02,
+      "p95": 3.151,
+      "p99": 11.322
+    },
+    "frame": {
+      "n": 30,
+      "p50": 39.276,
+      "p95": 51.187,
+      "p99": 96.619
+    },
+    "packet": {
+      "n": 30,
+      "p50": 27.437,
+      "p95": 36.576,
+      "p99": 49.516
+    },
+    "page": {
+      "n": 30,
+      "p50": 89.419,
+      "p95": 98.403,
+      "p99": 99.607
+    },
+    "scoped": {
+      "n": 30,
+      "p50": 9.428,
+      "p95": 15.16,
+      "p99": 16.236
+    },
+    "transition": {
+      "n": 30,
+      "p50": 3.589,
+      "p95": 4.952,
+      "p99": 8.228
+    },
+    "workspace": {
+      "n": 30,
+      "p50": 41.943,
+      "p95": 51.484,
+      "p99": 51.585
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "44fd7a5d0f2080a1ebc6e33920318d75d82f6e3b2cf58ae1b45291a477cbcd77",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 0,
+    "published_graph_version": 234
+  },
+  "packet_ids": 218,
+  "parameters": {
+    "atoms": 80,
+    "calls": 330,
+    "clients": 4,
+    "mix": "exact,frame,packet,capture,scoped,exact,transition,page,evidence,batch,workspace",
+    "rate": 5,
+    "stress": true,
+    "words": 64
+  },
+  "peak_rss_kib": 75936,
+  "peak_wal_bytes": 4202432,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 237,
+  "successful_per_s": 5,
+  "wire": {
+    "request_body_bytes": 269090,
+    "response_bytes": 16312178,
+    "responses": 390
+  },
+  "worker_cpu_s": 21.473875,
+  "worker_peak_rss_kib": 74784,
+  "writer_lanes": {
+    "foreground": {
+      "count": 103,
+      "hold_ns": 77288334,
+      "max_hold_ns": 5473793,
+      "wait_ns": 636319
+    },
+    "maintenance": {
+      "count": 490,
+      "hold_ns": 138497078,
+      "max_hold_ns": 15621120,
+      "wait_ns": 2116454
+    },
+    "read_effect": {
+      "count": 270,
+      "hold_ns": 50839864,
+      "max_hold_ns": 7950406,
+      "wait_ns": 1506341
+    }
+  }
+}

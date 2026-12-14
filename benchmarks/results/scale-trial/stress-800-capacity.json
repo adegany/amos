@@ -1,0 +1,191 @@
+{
+  "cache_hits": 28340,
+  "cache_misses": 1689,
+  "commit_checks": 45,
+  "counts": {
+    "compact_packets": 0,
+    "feedback_reads": 225,
+    "missing_batch_records": 1534,
+    "resident": 308,
+    "truncated": 45
+  },
+  "cpu_s": 13.706211796999998,
+  "elapsed_s": 32.93177911901148,
+  "failures": {
+    "batch.archived": 13,
+    "exact.archived": 25
+  },
+  "invalid_commits": 0,
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 578,
+  "maintenance_errors": 0,
+  "maintenance_runs": 6,
+  "manual_drain": {
+    "after": {
+      "idempotency": {
+        "bytes": 0,
+        "capped": false,
+        "catchup": false,
+        "oldest": null,
+        "oldest_age_seconds": 0,
+        "rows": 0
+      },
+      "journal": {
+        "bytes": 3519384,
+        "capped": false,
+        "catchup": true,
+        "oldest": "2026-12-14T17:18:54.672344Z",
+        "oldest_age_seconds": 52,
+        "rows": 570
+      }
+    },
+    "before": {
+      "idempotency": {
+        "bytes": 6507,
+        "capped": false,
+        "catchup": false,
+        "oldest": "2026-12-14T17:19:29.251913Z",
+        "oldest_age_seconds": 6,
+        "rows": 3
+      },
+      "journal": {
+        "bytes": 3844009,
+        "capped": false,
+        "catchup": true,
+        "oldest": "2026-12-14T17:18:54.397027Z",
+        "oldest_age_seconds": 41,
+        "rows": 632
+      }
+    },
+    "policy_status": "completed",
+    "rebuild_s": 5.858394151000539,
+    "refreshed_model": {
+      "generation": "43e266cc38e45f379a4c71a2ce87ded00fa89b619e6f6d91d13ee817475ac84b",
+      "latent_tokens": 300,
+      "mode": "full",
+      "pending_term_changes": 0,
+      "published_graph_version": 896
+    }
+  },
+  "max_uncollected": 4,
+  "milliseconds_including_failures": {
+    "batch": {
+      "n": 15,
+      "p50": 7.212,
+      "p95": 24.014,
+      "p99": 24.014
+    },
+    "capture": {
+      "n": 15,
+      "p50": 1.864,
+      "p95": 93.044,
+      "p99": 93.044
+    },
+    "evidence": {
+      "n": 15,
+      "p50": 2.022,
+      "p95": 42.924,
+      "p99": 42.924
+    },
+    "exact": {
+      "n": 30,
+      "p50": 1.706,
+      "p95": 15.492,
+      "p99": 92.169
+    },
+    "frame": {
+      "n": 15,
+      "p50": 196.555,
+      "p95": 563.113,
+      "p99": 563.113
+    },
+    "packet": {
+      "n": 15,
+      "p50": 156.696,
+      "p95": 755.492,
+      "p99": 755.492
+    },
+    "page": {
+      "n": 15,
+      "p50": 227.887,
+      "p95": 250.009,
+      "p99": 250.009
+    },
+    "scoped": {
+      "n": 15,
+      "p50": 19.661,
+      "p95": 190.264,
+      "p99": 190.264
+    },
+    "transition": {
+      "n": 15,
+      "p50": 4.13,
+      "p95": 20.384,
+      "p99": 20.384
+    },
+    "workspace": {
+      "n": 15,
+      "p50": 193.662,
+      "p95": 207.598,
+      "p99": 207.598
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "2190d69749bdd15632109c035f90f37046a96f44ab5a7a17fd1700e57612a191",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 27,
+    "published_graph_version": 880
+  },
+  "packet_ids": 113,
+  "parameters": {
+    "active_limit": 1024,
+    "atoms": 800,
+    "calls": 165,
+    "clients": 4,
+    "mix": "exact,frame,packet,capture,scoped,exact,transition,page,evidence,batch,workspace",
+    "rate": 5,
+    "segment_events": 64,
+    "stress": true,
+    "words": 64
+  },
+  "peak_rss_kib": 150196,
+  "peak_wal_bytes": 6163552,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 898,
+  "seed_lifecycle": {
+    "active": 320,
+    "archived": 480
+  },
+  "successful_per_s": 3.8484848484848486,
+  "wire": {
+    "request_body_bytes": 141452,
+    "response_bytes": 4202841,
+    "responses": 195
+  },
+  "worker_cpu_s": 10.947054,
+  "worker_peak_rss_kib": 147508,
+  "writer_lanes": {
+    "foreground": {
+      "count": 58,
+      "hold_ns": 106021636,
+      "max_hold_ns": 44891915,
+      "wait_ns": 25527710
+    },
+    "maintenance": {
+      "count": 540,
+      "hold_ns": 592721107,
+      "max_hold_ns": 68717234,
+      "wait_ns": 5546240
+    },
+    "read_effect": {
+      "count": 135,
+      "hold_ns": 41750907,
+      "max_hold_ns": 12420144,
+      "wait_ns": 14363244
+    }
+  }
+}

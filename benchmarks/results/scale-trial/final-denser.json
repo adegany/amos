@@ -1,0 +1,86 @@
+{
+  "cache_hits": 7210,
+  "cache_misses": 240,
+  "counts": {
+    "resident": 60,
+    "truncated": 30
+  },
+  "cpu_s": 5.452728457999999,
+  "elapsed_s": 19.691621661011595,
+  "failures": {
+    "packet.AssertionError": 10
+  },
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 250,
+  "maintenance_errors": 0,
+  "maintenance_runs": 0,
+  "manual_drain": {},
+  "max_uncollected": 3,
+  "milliseconds_including_failures": {
+    "frame": {
+      "n": 10,
+      "p50": 139.75,
+      "p95": 1343.873,
+      "p99": 1343.873
+    },
+    "packet": {
+      "n": 10,
+      "p50": 121.403,
+      "p95": 468.794,
+      "p99": 468.794
+    },
+    "page": {
+      "n": 10,
+      "p50": 183.234,
+      "p95": 199.399,
+      "p99": 199.399
+    },
+    "scoped": {
+      "n": 10,
+      "p50": 16.537,
+      "p95": 830.093,
+      "p99": 830.093
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "505d2f1e05be0cde1b11194ebe09ef80d70fca2c4ced0faf6a1be5f6107eb807",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 0,
+    "published_graph_version": 240
+  },
+  "packet_ids": 20,
+  "parameters": {
+    "atoms": 240,
+    "calls": 40,
+    "clients": 4,
+    "mix": "frame,scoped,packet,page",
+    "rate": 2,
+    "stress": false,
+    "words": 512
+  },
+  "peak_rss_kib": 141812,
+  "peak_wal_bytes": 1713952,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 250,
+  "successful_per_s": 1.5234905746436551,
+  "worker_cpu_s": 0,
+  "worker_peak_rss_kib": 0,
+  "writer_lanes": {
+    "foreground": {
+      "count": 23,
+      "hold_ns": 31603773,
+      "max_hold_ns": 2376528,
+      "wait_ns": 127141
+    },
+    "read_effect": {
+      "count": 40,
+      "hold_ns": 23103258,
+      "max_hold_ns": 13913266,
+      "wait_ns": 313887
+    }
+  }
+}

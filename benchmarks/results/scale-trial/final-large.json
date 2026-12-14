@@ -1,0 +1,102 @@
+{
+  "cache_hits": 35224,
+  "cache_misses": 796,
+  "counts": {
+    "resident": 180,
+    "truncated": 60
+  },
+  "cpu_s": 11.962366787999999,
+  "elapsed_s": 32.02313317300286,
+  "failures": {},
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 880,
+  "maintenance_errors": 0,
+  "maintenance_runs": 0,
+  "manual_drain": {},
+  "max_uncollected": 4,
+  "milliseconds_including_failures": {
+    "capture": {
+      "n": 20,
+      "p50": 1.682,
+      "p95": 12.905,
+      "p99": 40.406
+    },
+    "exact": {
+      "n": 40,
+      "p50": 2.022,
+      "p95": 10.453,
+      "p99": 102.514
+    },
+    "frame": {
+      "n": 20,
+      "p50": 186.705,
+      "p95": 200.957,
+      "p99": 574.653
+    },
+    "packet": {
+      "n": 20,
+      "p50": 159.527,
+      "p95": 182.165,
+      "p99": 765.422
+    },
+    "page": {
+      "n": 20,
+      "p50": 231.849,
+      "p95": 241.896,
+      "p99": 241.898
+    },
+    "scoped": {
+      "n": 20,
+      "p50": 18.151,
+      "p95": 30.685,
+      "p99": 99.109
+    },
+    "transition": {
+      "n": 20,
+      "p50": 3.939,
+      "p95": 6.218,
+      "p99": 11.563
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "eabb07d6930c7c2b6ae130739bd2124bf7bc7409753e66cef4fadb08dfc3f980",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 179,
+    "published_graph_version": 800
+  },
+  "packet_ids": 120,
+  "parameters": {
+    "atoms": 800,
+    "calls": 160,
+    "clients": 4,
+    "mix": "",
+    "rate": 5,
+    "stress": false,
+    "words": 64
+  },
+  "peak_rss_kib": 114120,
+  "peak_wal_bytes": 4165352,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 880,
+  "successful_per_s": 4.996388052837009,
+  "worker_cpu_s": 0,
+  "worker_peak_rss_kib": 0,
+  "writer_lanes": {
+    "foreground": {
+      "count": 73,
+      "hold_ns": 96443434,
+      "max_hold_ns": 11587629,
+      "wait_ns": 436814
+    },
+    "read_effect": {
+      "count": 120,
+      "hold_ns": 62358091,
+      "max_hold_ns": 12274261,
+      "wait_ns": 798541
+    }
+  }
+}

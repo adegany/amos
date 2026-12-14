@@ -1,0 +1,55 @@
+{
+  "cache_hits": null,
+  "cache_misses": null,
+  "commit_checks": 0,
+  "counts": {
+    "feedback_reads": 24,
+    "resident": 72,
+    "truncated": 24
+  },
+  "cpu_s": 42.078989234999995,
+  "elapsed_s": 47.81015879500774,
+  "failures": {},
+  "invalid_commits": 0,
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 80,
+  "maintenance_errors": 0,
+  "maintenance_runs": 0,
+  "manual_drain": {},
+  "max_uncollected": 1,
+  "milliseconds_including_failures": {
+    "frame": {
+      "n": 24,
+      "p50": 1739.735,
+      "p95": 1835.739,
+      "p99": 1842.704
+    }
+  },
+  "missing_receipts": 0,
+  "model": null,
+  "packet_ids": 1,
+  "parameters": {
+    "atoms": 80,
+    "calls": 24,
+    "clients": 4,
+    "mix": "frame",
+    "rate": 0.5,
+    "stress": false,
+    "words": 64
+  },
+  "peak_rss_kib": 48592,
+  "peak_wal_bytes": 292552,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 80,
+  "successful_per_s": 0.5,
+  "wire": {
+    "request_body_bytes": 9432,
+    "response_bytes": 396624,
+    "responses": 24
+  },
+  "worker_cpu_s": 0,
+  "worker_peak_rss_kib": 0,
+  "writer_lanes": null
+}

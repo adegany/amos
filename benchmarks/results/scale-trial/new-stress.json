@@ -1,0 +1,123 @@
+{
+  "cache_hits": 10955,
+  "cache_misses": 189,
+  "counts": {
+    "refresh": 4,
+    "resident": 724,
+    "truncated": 90
+  },
+  "cpu_s": 29.772520988000004,
+  "elapsed_s": 65.84968477400253,
+  "failures": {},
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 10,
+  "maintenance_errors": 0,
+  "maintenance_runs": 13,
+  "milliseconds_including_failures": {
+    "batch": {
+      "n": 30,
+      "p50": 12.904,
+      "p95": 3448.909,
+      "p99": 3727.399
+    },
+    "capture": {
+      "n": 30,
+      "p50": 1.942,
+      "p95": 3164.405,
+      "p99": 3195.308
+    },
+    "evidence": {
+      "n": 30,
+      "p50": 2.192,
+      "p95": 3553.549,
+      "p99": 3885.647
+    },
+    "exact": {
+      "n": 60,
+      "p50": 2.123,
+      "p95": 3064.823,
+      "p99": 4124.383
+    },
+    "frame": {
+      "n": 30,
+      "p50": 50.286,
+      "p95": 4830.815,
+      "p99": 4921.966
+    },
+    "packet": {
+      "n": 30,
+      "p50": 32.494,
+      "p95": 4975.613,
+      "p99": 5465.065
+    },
+    "page": {
+      "n": 30,
+      "p50": 53.809,
+      "p95": 4869.562,
+      "p99": 5220.496
+    },
+    "scoped": {
+      "n": 30,
+      "p50": 11.354,
+      "p95": 4423.865,
+      "p99": 4717.992
+    },
+    "transition": {
+      "n": 30,
+      "p50": 5.561,
+      "p95": 2963.999,
+      "p99": 3949.144
+    },
+    "workspace": {
+      "n": 30,
+      "p50": 46.885,
+      "p95": 3992.572,
+      "p99": 5319.623
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "2fe5a257cf8698882b861836b4e90a082f07735bd680d88de3b13d99203ea31d",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 63,
+    "published_graph_version": 202
+  },
+  "packet_ids": 202,
+  "parameters": {
+    "atoms": 80,
+    "calls": 330,
+    "clients": 4,
+    "mix": "exact,frame,packet,capture,scoped,exact,transition,page,evidence,batch,workspace",
+    "rate": 5,
+    "stress": true,
+    "words": 64
+  },
+  "peak_rss_kib": 96676,
+  "peak_wal_bytes": 4371352,
+  "peak_writer_waiters": 1,
+  "replay": "ok",
+  "revision": 234,
+  "successful_per_s": 5.01141351143239,
+  "writer_lanes": {
+    "foreground": {
+      "count": 103,
+      "hold_ns": 2039212810,
+      "max_hold_ns": 626611937,
+      "wait_ns": 1267633
+    },
+    "maintenance": {
+      "count": 510,
+      "hold_ns": 239185800,
+      "max_hold_ns": 59384775,
+      "wait_ns": 10153599
+    },
+    "read_effect": {
+      "count": 274,
+      "hold_ns": 991756554,
+      "max_hold_ns": 97989607,
+      "wait_ns": 182410401
+    }
+  }
+}

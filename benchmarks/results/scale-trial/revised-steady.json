@@ -1,0 +1,74 @@
+{
+  "cache_hits": 22960,
+  "cache_misses": 80,
+  "commit_checks": 0,
+  "counts": {
+    "feedback_reads": 288,
+    "resident": 864,
+    "truncated": 288
+  },
+  "cpu_s": 9.044617342,
+  "elapsed_s": 47.86614832398482,
+  "failures": {},
+  "invalid_commits": 0,
+  "journal": "ok",
+  "latent_tokens": 300,
+  "live_events": 80,
+  "maintenance_errors": 0,
+  "maintenance_runs": 0,
+  "manual_drain": {},
+  "max_uncollected": 1,
+  "milliseconds_including_failures": {
+    "frame": {
+      "n": 288,
+      "p50": 30.603,
+      "p95": 36.996,
+      "p99": 42.649
+    }
+  },
+  "missing_receipts": 0,
+  "model": {
+    "generation": "ab1a6d72fc8866deb44d52dad5fa8a5e7073cdd67544ca07e5bc32404436ebf2",
+    "latent_tokens": 300,
+    "mode": "full",
+    "pending_term_changes": 0,
+    "published_graph_version": 80
+  },
+  "packet_ids": 1,
+  "parameters": {
+    "atoms": 80,
+    "calls": 288,
+    "clients": 4,
+    "mix": "frame",
+    "rate": 6,
+    "stress": false,
+    "words": 64
+  },
+  "peak_rss_kib": 48456,
+  "peak_wal_bytes": 4128272,
+  "peak_writer_waiters": 0,
+  "replay": "ok",
+  "revision": 80,
+  "successful_per_s": 6,
+  "wire": {
+    "request_body_bytes": 113184,
+    "response_bytes": 4583808,
+    "responses": 288
+  },
+  "worker_cpu_s": 0,
+  "worker_peak_rss_kib": 0,
+  "writer_lanes": {
+    "foreground": {
+      "count": 13,
+      "hold_ns": 4777299,
+      "max_hold_ns": 491507,
+      "wait_ns": 49685
+    },
+    "read_effect": {
+      "count": 288,
+      "hold_ns": 72112130,
+      "max_hold_ns": 9370525,
+      "wait_ns": 1777634
+    }
+  }
+}
