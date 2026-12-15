@@ -50,6 +50,8 @@ def run(args):
         check_space()
         seed(path, 80, 64, ("capture", "transition"), False)
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
+        if args.checkpoint_changes:
+            options["checkpoint_changes"] = args.checkpoint_changes
         with AmosHTTPServer(("127.0.0.1", 0), str(path), **options) as server:
             if args.transport != "default":
                 handler = server.RequestHandlerClass
@@ -154,7 +156,7 @@ def run(args):
                 "parameters": vars(args),
                 "milliseconds": {key: stats(data) for key, data in results.items()},
                 "response_bytes": sizes, "maintenance_ticks": ticks,
-                "precheckpoints": server.checkpoints.status() if args.checkpoint_every else {},
+                "precheckpoints": server.checkpoints.status() if getattr(server, "checkpoints", None) else {},
                 "revision": reopened.store.graph_version(),
                 "replay": "ok", "journal": "ok",
             }
@@ -169,7 +171,10 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--value-bytes", type=int, default=16)
     parser.add_argument("--checkpoint-every", type=int, default=0)
+    parser.add_argument("--checkpoint-changes", type=int, default=0)
     args = parser.parse_args()
-    if args.samples < 1 or args.checkpoint_every < 0 or not 0 <= args.value_bytes <= 8 * 1024**2:
+    if (args.samples < 1 or min(args.checkpoint_every, args.checkpoint_changes) < 0
+            or (args.checkpoint_every and args.checkpoint_changes)
+            or not 0 <= args.value_bytes <= 8 * 1024**2):
         parser.error("invalid trial size")
     print(json.dumps(run(args), sort_keys=True))
