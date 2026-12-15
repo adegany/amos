@@ -551,6 +551,7 @@ class ContinuityService:
         receipt_source_type: str | None = None,
         prior_read: Mapping[str, Any] | None = None,
         transaction_capture: Mapping[str, Any] | None = None,
+        verify_new_evidence: bool = False,
         provenance_read: Mapping[str, Any] | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
@@ -606,9 +607,15 @@ class ContinuityService:
             if prior_read is None or receipt_source_type is None:
                 raise ValidationError("transaction_capture requires prior_read and a receipt")
             request_payload["transaction_capture"] = self._mapping(transaction_capture, "transaction_capture")
+        if type(verify_new_evidence) is not bool:
+            raise ValidationError("verify_new_evidence must be a boolean")
+        if verify_new_evidence:
+            if transaction_capture is None or not evidence_input:
+                raise ValidationError("verified evidence requires a transaction capture and records")
+            request_payload["verify_new_evidence"] = True
         if provenance_read is not None:
             read = self._mapping(provenance_read, "provenance_read")
-            if (transaction_capture is None or edge_input or evidence_input
+            if (transaction_capture is None or edge_input or (evidence_input and not verify_new_evidence)
                     or set(read) != {"requester", "target_processor"}):
                 raise ValidationError("invalid provenance_read")
             for field in read:
@@ -647,6 +654,15 @@ class ContinuityService:
                 )
             model = self.store.model_identity()
             prepared = prepare_atoms()
+            if verify_new_evidence:
+                # Enforce canonical IDs and checksums. Never let a caller
+                # nominate an unrelated record or supply its own checksum.
+                for item in evidence_input:
+                    identity = dict(item)
+                    policy = identity.pop("access_policy", None)
+                    if policy != {"visibility": [actor], "mutable_by": ["owner"], "sensitivity": "normal"}:
+                        raise ValidationError("verified evidence requires actor-only visibility")
+                    self._transaction_capture(identity, transaction_scope, idempotency_key)
             prepared_evidence = [
                 self._scoped_evidence(item, transaction_scope)
                 for item in evidence_input
@@ -671,6 +687,15 @@ class ContinuityService:
                         f"duplicate evidence in transaction: {evidence_id}"
                     )
                 evidence_ids.add(evidence_id)
+
+            if verify_new_evidence:
+                # Recheck both namespaces under the same writer as the CAS.
+                # A byte-identical transaction retry already returned above.
+                refs = sorted(evidence_ids)
+                if (any(atom["id"] in evidence_ids for atom in prepared)
+                        or any(any(self.store.reference_records(refs[i:i+128]).values())
+                               for i in range(0, len(refs), 128))):
+                    raise ValidationError("verified evidence identity already exists")
 
             if transaction_capture is not None:
                 # Match the separate capture's event order and model identity.
@@ -988,6 +1013,8 @@ class ContinuityService:
             )
             for item in prepared_evidence:
                 self.store.insert_evidence(conn, item, event["event_id"])
+                if verify_new_evidence and conn.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise ValidationError("verified evidence was not inserted")
             self.store.supersede_heads(conn, superseded_atoms)
             for atom in prepared:
                 self.store.insert_atom(conn, atom)

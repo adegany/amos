@@ -346,6 +346,10 @@ def run(args):
             if not hasattr(client, "bundle_project_receipt"):
                 raise ValueError("requires the paired Jev client with transaction capture support")
             client.bundle_project_receipt = True
+        if args.compact_project_operations:
+            if not hasattr(client, "compact_project_operations"):
+                raise ValueError("requires the paired Jev operation history reader")
+            client.compact_project_operations = True
         if args.repeat_work_read:
             client.reuse_project_snapshot = False
         try:
@@ -919,6 +923,9 @@ if __name__ == "__main__":
     parser.add_argument("--repeat-work-read", action="store_true")
     parser.add_argument("--reuse-loaded-project", action="store_true")
     parser.add_argument("--bundle-project-receipt", action="store_true")
+    parser.add_argument("--initial-operations", type=int, default=0)
+    parser.add_argument("--append-operations", action="store_true")
+    parser.add_argument("--compact-project-operations", action="store_true")
     parser.add_argument(
         "--active-limit", type=int, help="private fixture active record capacity"
     )
@@ -957,6 +964,12 @@ if __name__ == "__main__":
         parser.error("invalid time window, post-policy wait or history settings")
     if args.repeat_work_read and (args.reuse_loaded_project or args.bundle_project_receipt):
         parser.error("incompatible project read options")
+    if not 0 <= args.initial_operations <= 4096:
+        parser.error("select 0 to 4096 initial operations per project")
+    if args.compact_project_operations and not (
+        args.bundle_project_receipt and (args.initial_operations or args.append_operations)
+    ):
+        parser.error("use bundled receipts with initial or appended operations")
     if args.project_lifetime < 2:
         parser.error("a lifecycle requires at least two revisions")
     if (

@@ -198,11 +198,70 @@ def test_provenance_is_typed_scoped_and_rechecked(amos, monkeypatch, case):
         assert amos.store.get_atom("lesson") is None
 
 
+def attach_page(request):
+    page = {"source_type": "test.operations", "source_ref": "operation-page",
+            "payload": {"version": 2, "entries": {"key": {"result": "kept"}}},
+            "access_policy": {"visibility": ["worker"], "mutable_by": ["owner"], "sensitivity": "normal"},
+            "captured_at": "2026-03-14T08:10:00+00:00"}
+    page["evidence_id"] = normalize_evidence(page)["evidence_id"]
+    request["atoms"][0]["payload"]["operation_page"] = page["evidence_id"]
+    request["verify_new_evidence"] = True
+    request["evidence"] = [page]
+    return page
+
+
+@pytest.mark.parametrize("case", [
+    "key", "payload", "policy", "checksum", "scope", "existing", "atom", "duplicate", "late", "skip",
+])
+def test_verified_evidence_rejects_collisions_and_rolls_back(amos, monkeypatch, case):
+    request = setup(amos)
+    page = attach_page(request)
+    ref = page["evidence_id"]
+    error = ValidationError
+    if case == "key":
+        page["source_ref"] = "different"
+    elif case == "payload":
+        page["payload"]["version"] += 1
+    elif case == "policy":
+        page["access_policy"]["visibility"] = ["all"]
+    elif case == "checksum":
+        page["checksum"] = "untrusted"
+    elif case == "scope":
+        page["scope"] = {"namespace": "different"}
+    elif case == "existing":
+        amos.commit_memory_transaction(evidence=[dict(page, payload={"different": True})])
+    elif case == "atom":
+        amos.commit_atom({"type": "belief", "id": ref, "payload": {"claim": "another record"}})
+    elif case == "duplicate":
+        request["evidence"].append(page)
+    elif case == "skip":
+        with amos.store.transaction() as conn:
+            conn.execute("""CREATE TRIGGER ignored_insert BEFORE INSERT ON amos_evidence
+                WHEN new.source_type='test.operations' BEGIN SELECT RAISE(IGNORE); END""")
+    else:
+        real = amos.continuity._capture_event
+
+        def fail(**kw):
+            if kw["source_ref"] == "second:receipt":
+                assert amos.store.get_evidence(ref)
+                raise RuntimeError("fail after staged page")
+            return real(**kw)
+
+        monkeypatch.setattr(amos.continuity, "_capture_event", fail)
+        error = RuntimeError
+    revision = amos.store.graph_version()
+    with pytest.raises(error):
+        amos.commit_memory_transaction(**request)
+    check_rollback(amos, request, revision)
+    assert bool(amos.store.get_evidence(ref)) == (case == "existing")
+
+
 @pytest.mark.parametrize("stage", ["commit_start", "committed"])
 def test_abrupt_exit_and_recovery_after_partitioning(tmp_path, stage):
     path = tmp_path / "abrupt.db"
     with closing(Amos(path)) as service:
         request = setup(service)
+        page = attach_page(request)
     child = """
 import json, os, sys
 from amos import Amos
@@ -223,9 +282,11 @@ with request_context(deadline_epoch_seconds=None, request_id="fault", trace=stop
     with closing(Amos(path)) as service:
         if stage == "commit_start":
             check_rollback(service, request)
+            assert service.store.get_evidence(page["evidence_id"]) is None
         else:
             assert service.store.graph_version() == 5
         response = service.commit_memory_transaction(**request)
+        assert response["evidence_refs"] == [page["evidence_id"]]
         service.store.partition_journal = True
         for limit in (2, 3):
             service.store.compact_journal_segment(
@@ -236,6 +297,8 @@ with request_context(deadline_epoch_seconds=None, request_id="fault", trace=stop
             service.store.conn.backup(dest)
     with closing(Amos(tmp_path / "backup.db")) as restored:
         assert restored.commit_memory_transaction(**request) == response
+        record = restored.store.get_evidence(page["evidence_id"])
+        assert record["payload"] == page["payload"] and record["event_id"] == response["event_id"]
         assert restored.store.graph_version() == 5
         assert restored.verify_journal_chain()["status"] == restored.verify_replay()["status"] == "ok"
         assert restored.store.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

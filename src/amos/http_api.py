@@ -1145,6 +1145,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                     result["supports_prior_read"] = True
                     if server.transaction_captures:
                         result["supports_transaction_capture"] = True
+                        result["supports_verified_evidence"] = True
                 return self._write_json(result)
             if path == "/v1/maintenance-leases:acquire":
                 request = dict(body)

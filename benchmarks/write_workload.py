@@ -30,6 +30,9 @@ class ProjectWrites:
         self.workflow = None
         self.records = None
         self.bundled = getattr(args, "bundle_project_receipt", False)
+        self.initial_operations = getattr(args, "initial_operations", 0)
+        self.append_operations = getattr(args, "append_operations", False)
+        self.compact_operations = getattr(args, "compact_project_operations", False)
         if "save" in kinds:
             from cogito.executive.store import WorkflowStore
             from cogito.projects.records import ProjectRecords
@@ -57,6 +60,12 @@ class ProjectWrites:
                         "lifecycle": "active", "version": 1, "learning": {},
                         "runs": {}, "work": {}, "draft_definition_ref": self.definition,
                     }
+                    if self.initial_operations or self.append_operations:
+                        state = details["project_state"]
+                        state["operations"] = {}
+                        for n in range(self.initial_operations):
+                            self.records.remember(state, f"initial-{n}", "review", {"step": n},
+                                                  {"record_ref": self.definition})
                 memory.transition(
                     "project", project, "Review evidence", "active", [],
                     project + "-1", {}, work_details=details,
@@ -103,6 +112,11 @@ class ProjectWrites:
                     })
                     state["learning"]["review"] = lesson
                     sources.append(lesson)
+                if self.append_operations:
+                    request_id = f"update-{version}"
+                    args = {"step": version}
+                    assert self.records.operation(state, request_id, "review", args) is None
+                    self.records.remember(state, request_id, "review", args, {"saved": version})
                 result = self.records.commit(
                     state, head, actor="load-test", reason="review", source_refs=sources
                 )
@@ -172,6 +186,46 @@ class ProjectWrites:
             )
         state = atom["payload"]["work_details"]["project_state"]
         lesson = state["learning"].get("review")
+        if self.initial_operations or self.append_operations:
+            from cogito.executive.contracts import digest
+            from cogito.projects import operation_history
+
+            expected = self.initial_operations + (version - 1 if self.append_operations else 0)
+            root = state.get("operation_history")
+            if bool(root) != self.compact_operations:
+                return False
+            if root:
+                page = store.get_evidence(root["ref"])
+                if (not page or root["count"] != expected
+                        or (self.append_operations and page["event_id"] != row["journal_event_id"])):
+                    return False
+            elif len(state["operations"]) != expected:
+                return False
+
+            records = SimpleNamespace(
+                runtime=self.records.runtime, get=lambda ref: store.get_evidence(ref)["payload"]
+            )
+            if self.append_operations:
+                key = digest(["review", f"update-{version - 1}"])
+                if operation_history.entry(records, state, key) != {
+                    "input_digest": digest({"step": version - 1}), "result": {"saved": version - 1}
+                }:
+                    return False
+            if version == self.versions[project]:
+                history = operation_history.materialize(records, state)
+                if len(history) != expected:
+                    return False
+                for n in range(self.initial_operations):
+                    if history.get(digest(["review", f"initial-{n}"])) != {
+                        "input_digest": digest({"step": n}), "result": {"record_ref": self.definition}
+                    }:
+                        return False
+                if self.append_operations:
+                    for n in range(1, version):
+                        if history.get(digest(["review", f"update-{n}"])) != {
+                            "input_digest": digest({"step": n}), "result": {"saved": n}
+                        }:
+                            return False
         if self.bundled:
             from cogito.executive.contracts import digest
 

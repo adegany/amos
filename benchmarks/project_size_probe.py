@@ -1,4 +1,4 @@
-"""Isolate the cost of carrying unchanged operation history in a real Jev save."""
+"""Measure ordinary saves and appends with inline or revision-pinned Jev history."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def index_probe(service, scope):
     }
 
 
-def trial(operations, samples, *, inspect_index=False):
+def trial(operations, samples, *, inspect_index=False, compact=False, append=False):
     if not __debug__:
         raise ValueError("verification requires assertions")
     with TemporaryDirectory(prefix="amos-project-size-") as tmp:
@@ -119,6 +119,7 @@ def trial(operations, samples, *, inspect_index=False):
                 f"http://127.0.0.1:{server.server_port}",
                 amos_checkout=Path(amos.__file__).resolve().parents[2],
                 reuse_loaded_project=True, bundle_project_receipt=True,
+                compact_project_operations=False,
             )
             try:
                 memory = AmosMemory(client, namespace="load-test", agent_id="load-test")
@@ -132,7 +133,15 @@ def trial(operations, samples, *, inspect_index=False):
                         records.remember(state, str(n), "review", {"step": n},
                                          {"record_ref": writes.definition})
                     history = digest(state["operations"])
+                    # Start from the same actual inline project revision, so
+                    # conversion and its first full read are timed separately.
+                    records.commit(state, head, actor="load-test", reason="legacy")
+                    client.compact_project_operations = compact
+                    setup_start = time.monotonic()
+                    state, head = records.load("save-0")
                     records.commit(state, head, actor="load-test", reason="setup")
+                    setup_ms = (time.monotonic() - setup_start) * 1000
+                    assert not (compact and operations) or "operation_history" in state
                     loads, saves, totals = [], [], []
                     with closing(WriteTrace(server, client, path)) as trace:
                         for n in range(-4, samples):
@@ -148,6 +157,11 @@ def trial(operations, samples, *, inspect_index=False):
                             with client.write_operation(trace_id=key):
                                 state, head = records.load("save-0")
                                 loaded = time.monotonic()
+                                if append:
+                                    key_id = f"append-{n}"
+                                    assert records.operation(state, key_id, "review", {"step": n}) is None
+                                    records.remember(state, key_id, "review", {"step": n},
+                                                     {"record_ref": writes.definition})
                                 result = records.commit(state, head, actor="load-test", reason="review")
                             end = time.monotonic()
                             trace.finish(key, "warm" if n < 0 else "save", start, start,
@@ -159,9 +173,17 @@ def trial(operations, samples, *, inspect_index=False):
                                 saves.append((end - loaded) * 1e9)
                                 totals.append((end - start) * 1e9)
                         timing = trace.summary()["save"]
-                        assert timing["request_counts"] == {2: samples}
-                        assert timing["commit_counts"] == {2: samples}
-                    assert digest(result["operations"]) == history
+                        if not append:
+                            assert timing["request_counts"] == {2: samples}
+                            assert timing["commit_counts"] == {2: samples}
+                    measured_wire = tuple(wire)
+                    content = records.all_operations(result)
+                    if append:
+                        for n in range(-4, samples):
+                            assert content.pop(digest(["review", f"append-{n}"])) == {
+                                "input_digest": digest({"step": n}), "result": {"record_ref": writes.definition},
+                            }
+                    assert digest(content) == history
                     state_bytes = len(encoded(result).encode())
             finally:
                 client.close()
@@ -174,12 +196,22 @@ def trial(operations, samples, *, inspect_index=False):
                 "WHERE graph_version>?", (revision,)
             ).fetchone()
             assert events == 3 * samples
+            pages = store.conn.execute(
+                "SELECT count(*) FROM amos_evidence e JOIN amos_event_journal j ON j.event_id=e.event_id "
+                "WHERE j.graph_version>? AND e.source_type='cogito.jev.project_operations'", (revision,)
+            ).fetchone()[0]
+            if compact and append:
+                assert pages >= samples
+            else:
+                assert pages == 0
             assert all(writes.verify(store, check) for check in checks)
             assert service.verify_journal_chain()["status"] == service.verify_replay()["status"] == "ok"
             return {
                 "operations": operations, "samples": samples, "canonical_state_bytes": state_bytes,
-                "request_bytes_per_save": round(wire[0] / samples),
-                "response_bytes_per_save": round(wire[1] / samples),
+                "setup_ms": round(setup_ms, 3), "compact": compact, "append": append,
+                "pages_written": pages,
+                "request_bytes_per_save": round(measured_wire[0] / samples),
+                "response_bytes_per_save": round(measured_wire[1] / samples),
                 "event_payload_bytes_per_save": round(payload_bytes / samples),
                 "ms": {"load": stats(loads), "commit_path": stats(saves), "total": stats(totals)},
                 "trace": timing, "verified": len(checks), "journal": "ok", "replay": "ok",
@@ -193,9 +225,12 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=60)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--index-probe", action="store_true")
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--append", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.samples <= 256:
         parser.error("select 1 to 256 samples")
     sizes = [0, 32, 256, 1024]
-    print(json.dumps([trial(n, args.samples, inspect_index=args.index_probe)
+    print(json.dumps([trial(n, args.samples, inspect_index=args.index_probe,
+                            compact=args.compact, append=args.append)
                       for n in (sizes[::-1] if args.reverse else sizes)]))
