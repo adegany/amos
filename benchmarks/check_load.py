@@ -106,6 +106,7 @@ def compare(baseline, candidate, *, minimum_samples=1000, minimum_seconds=3600):
         ("project_lifetime", 12),
         ("initial_operations", 0),
         ("append_operations", False),
+        ("completed_work", 0),
         ("write_trace", False),
         ("checkpoint_every", 0),
         ("sample_seconds", 0),

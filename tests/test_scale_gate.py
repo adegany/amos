@@ -87,7 +87,9 @@ def test_gate_rejects_missed_class_lost_receipt_or_unqualified_baseline():
     assert "candidate active fixture changed" in compare(baseline, shifted)["issues"]
     shifted["parameters"] = dict(candidate["parameters"], hot_limit=1024)
     assert "unmatched hot_limit" in compare(baseline, shifted)["issues"]
-    for field, value in (("initial_operations", 1024), ("append_operations", True)):
+    for field, value in (
+        ("initial_operations", 1024), ("append_operations", True), ("completed_work", 1024),
+    ):
         changed = dict(candidate, parameters=dict(candidate["parameters"], **{field: value}))
         assert f"unmatched {field}" in compare(baseline, changed)["issues"]
     candidate["milliseconds_including_failures"]["capture"]["p95"] = 4.01
