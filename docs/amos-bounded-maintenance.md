@@ -4,6 +4,8 @@
 
 **Hold promotion.** The [next performance plan](amos-next-performance-plan.md) calls for a tenfold increase in completed throughput, p95 at or below a tenth of the qualified control for every class and no p99 regressions. There is still no qualifying control. Service capacity, internal compute improvements and client response times are reported separately.
 
+Later tests cover [partitioned journal publication and bundled writes](amos-journal-partitions.md) and [growing project histories](amos-project-operations.md).
+
 ## Endurance and operating limits
 
 The six-class workload cycles through exact reads, full captures, evidence puts, project creation, head advances and full project saves. The five-class workload omits creation and updates eight existing projects. Each starts with 80 active seeds of 64 words and four clients. Timings include scheduling, retries, feedback, decoding and errors. A save includes Jev reads, evidence, learning and the final receipt. Tests used loopback HTTP, generated private SQLite files and disposable ports, with ordinary durability settings. Runs overlapped on a shared host and volume. These are engineering measurements.

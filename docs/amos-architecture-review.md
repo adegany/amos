@@ -4,6 +4,8 @@
 
 **Keep the current store for the next experiments. Change what a project save has to process.** The most expensive case we reproduced occurs with a single client and almost no lock contention. A project revision carries its operation history through loading, copying, hashing, serialization, search indexing, journal projection and storage. Independent of that, all writers share one ordered database commit path. The first problem inflates the cost of each request. The second lets one long transaction delay unrelated work.
 
+The [operation-history implementation and measurements](amos-project-operations.md) follow up on the first recommendation. They cover ordinary saves, new operation results, completed work, and the remaining performance limits.
+
 ## Growing one project
 
 The usual mix opens more projects as it runs. Its save workload exercises eight existing series across saves and advances, but each save keeps a small project state. To distinguish growth of a single project from growth in the number of projects, the [size probe](../benchmarks/project_size_probe.py) added completed operation records using Jev's own `ProjectRecords.remember`. The saved result points to the same definition. Each subsequent review leaves that history unchanged.
