@@ -1,0 +1,51 @@
+{
+  "amos": {
+    "revision": "33cfc10",
+    "suite": "tests",
+    "outcome": "400 passed in 81.14s (0:01:21)"
+  },
+  "recall": {
+    "baseline": "3c0c326",
+    "cases": 20,
+    "mismatches": [],
+    "pages": 22
+  },
+  "jev": {
+    "revision": "d673f13",
+    "test_files": [
+      "tests/test_amos_client.py",
+      "tests/jev/test_amos_write_latency.py",
+      "tests/jev/test_amos_transition_recovery.py",
+      "tests/jev/test_autonomous_project_amos.py",
+      "tests/jev/test_canonical_memory.py",
+      "tests/jev/test_autonomous_project_boundaries.py",
+      "tests/jev/test_autonomous_project_recovery.py",
+      "tests/jev/test_autonomous_projects.py",
+      "tests/jev/test_project_learning_loop.py",
+      "tests/jev/test_project_receipt_evidence.py",
+      "tests/jev/test_project_receipt_report.py",
+      "tests/jev/test_project_admission_recall.py",
+      "tests/jev/test_project_evidence_compaction.py",
+      "tests/jev/test_memory_processor_parity.py",
+      "tests/jev/test_memory_recall_parity.py",
+      "tests/jev/test_memory_workspace_performance.py"
+    ],
+    "outcome": "299 passed in 79.80s (0:01:19)"
+  },
+  "compatibility": {
+    "base": "e419a4f",
+    "overlay": "36caaa0..d673f13",
+    "in_temporary_archive": true,
+    "test_files": [
+      "tests/test_amos_client.py",
+      "tests/jev/test_amos_write_latency.py",
+      "tests/jev/test_amos_transition_recovery.py",
+      "tests/jev/test_autonomous_project_amos.py",
+      "tests/jev/test_outcome_reflection.py",
+      "tests/jev/test_project_repair_scope.py",
+      "tests/jev/test_portfolio_batches.py",
+      "tests/jev/test_published_portfolios.py"
+    ],
+    "outcome": "162 passed in 32.58s"
+  }
+}

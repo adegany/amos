@@ -1,0 +1,138 @@
+{
+  "solver100": {
+    "snapshot_rows_after_stop": [
+      {
+        "through_graph_version": 266032,
+        "uncompressed_bytes": 333010858,
+        "compressed_bytes": 55706818,
+        "codec": "amos-chunks-v2"
+      },
+      {
+        "through_graph_version": 265862,
+        "uncompressed_bytes": 332765273,
+        "compressed_bytes": 55668802,
+        "codec": "amos-chunks-v2"
+      }
+    ],
+    "segment_rows_after_stop": [
+      {
+        "start_graph_version": 265863,
+        "end_graph_version": 266032,
+        "event_count": 170
+      },
+      {
+        "start_graph_version": 265351,
+        "end_graph_version": 265862,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 264839,
+        "end_graph_version": 265350,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 264327,
+        "end_graph_version": 264838,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 263815,
+        "end_graph_version": 264326,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 263303,
+        "end_graph_version": 263814,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 262791,
+        "end_graph_version": 263302,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 262279,
+        "end_graph_version": 262790,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 261767,
+        "end_graph_version": 262278,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 261255,
+        "end_graph_version": 261766,
+        "event_count": 512
+      }
+    ]
+  },
+  "default100": {
+    "snapshot_rows_after_stop": [
+      {
+        "through_graph_version": 266032,
+        "uncompressed_bytes": 332974420,
+        "compressed_bytes": 55696999,
+        "codec": "amos-chunks-v2"
+      },
+      {
+        "through_graph_version": 265690,
+        "uncompressed_bytes": 332513575,
+        "compressed_bytes": 55627305,
+        "codec": "amos-chunks-v2"
+      }
+    ],
+    "segment_rows_after_stop": [
+      {
+        "start_graph_version": 265691,
+        "end_graph_version": 266032,
+        "event_count": 342
+      },
+      {
+        "start_graph_version": 265179,
+        "end_graph_version": 265690,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 264667,
+        "end_graph_version": 265178,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 264155,
+        "end_graph_version": 264666,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 263643,
+        "end_graph_version": 264154,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 263131,
+        "end_graph_version": 263642,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 262619,
+        "end_graph_version": 263130,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 262107,
+        "end_graph_version": 262618,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 261595,
+        "end_graph_version": 262106,
+        "event_count": 512
+      },
+      {
+        "start_graph_version": 261083,
+        "end_graph_version": 261594,
+        "event_count": 512
+      }
+    ]
+  }
+}

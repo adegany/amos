@@ -2,6 +2,8 @@
 
 14 December 2026 · Proposed work after [sustained maintenance qualification](amos-sustained-maintenance.md) · No production change
 
+[Implementation and qualification results](amos-bounded-maintenance.md) cover the follow-up trials, remaining bottlenecks and reasons to hold promotion.
+
 **First make the cost of an existing request independent of unrelated history.** Keep the continuous workers opt-in. They meet the tested maintenance-age budget, but average throughput conceals stalls. In parallel, measure the minimum cost of a single durable operation. That will tell us whether the current write path can reach a tenth of today's latency even with empty queues.
 
 The two hour-long 10/s runs separate part of the problem. The standard workload had 48.15 ms full-save p95 and 11 peak uncollected requests. All 80 active seeds were archived during catch-up. Updating eight existing projects preserved all 80 seeds, with 24.92 ms save p95 and eight peak uncollected requests. Even the existing-project run missed the four-request gate. The 20/s trial failed at 33m 55s, the 100/s trial at 4m 25s and the scaled soak at 50s. Both maintenance and the caller path need independent tests.

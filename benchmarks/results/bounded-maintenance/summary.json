@@ -1,0 +1,1142 @@
+{
+  "purpose": "Single-trial hourly prerequisites only. No speedup or production gate is established.",
+  "trials": {
+    "default-10": {
+      "automatic_catchup": true,
+      "calls_per_s": 9.96,
+      "during_traffic": {
+        "journal": 1816,
+        "model": 20
+      },
+      "elapsed_seconds": 125.0,
+      "end_fixture_MiB": null,
+      "idle_seconds": null,
+      "inputs": {
+        "active_limit": null,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": null,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": null,
+        "rate": 10.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "active fixture changed",
+        "missing observations",
+        "incorrect observations per class",
+        "failed requests or maintenance",
+        "too short",
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "lost feedback, active seeds or model during traffic",
+        "automatic catch-up unverified",
+        "incomplete maintenance samples",
+        "advance insufficient samples",
+        "capture insufficient samples",
+        "exact insufficient samples",
+        "put insufficient samples",
+        "save insufficient samples",
+        "transition insufficient samples"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "lost feedback, active seeds or model during traffic",
+        "automatic catch-up unverified",
+        "incomplete maintenance samples"
+      ],
+      "missing_receipts": 0,
+      "observations": 1250,
+      "peak": 1,
+      "peak_WAL_MiB": 4.42,
+      "peak_eligible_age": 16,
+      "peak_model_age": 11,
+      "post_policy": null,
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {
+        "exact.archived": 5
+      },
+      "run": "default-10.json",
+      "save_ms": {
+        "n": 208,
+        "p50": 11.008,
+        "p95": 19.393,
+        "p99": 24.719
+      },
+      "scheduled": 36006,
+      "seeds": {
+        "active": 28,
+        "archived": 52
+      },
+      "settle_seconds": 6.662,
+      "solver": "python",
+      "stopped": [
+        "lost feedback or failed request",
+        "changed seed lifecycle or lost latent model"
+      ],
+      "tracked_receipts": 209,
+      "verified_writes": 1041,
+      "verified_writes_per_second": 8.328
+    },
+    "default100": {
+      "automatic_catchup": true,
+      "calls_per_s": 99.987,
+      "during_traffic": {
+        "journal": 263642,
+        "model": 144
+      },
+      "elapsed_seconds": 1735.22,
+      "end_fixture_MiB": 1660.42,
+      "idle_seconds": null,
+      "inputs": {
+        "active_limit": null,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": null,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 100.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "missing observations",
+        "incorrect observations per class",
+        "too short",
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "incomplete maintenance samples"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "incomplete maintenance samples"
+      ],
+      "missing_receipts": 0,
+      "observations": 173500,
+      "peak": 217,
+      "peak_WAL_MiB": 163.8,
+      "peak_eligible_age": 16,
+      "peak_model_age": 18,
+      "post_policy": null,
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "default100.json",
+      "save_ms": {
+        "n": 28916,
+        "p50": 10.301,
+        "p95": 94.348,
+        "p99": 605.744
+      },
+      "scheduled": 360006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 13.542,
+      "solver": "python",
+      "stopped": [
+        "persistent client backlog"
+      ],
+      "tracked_receipts": 28917,
+      "verified_writes": 144583,
+      "verified_writes_per_second": 83.323
+    },
+    "default20": {
+      "automatic_catchup": true,
+      "calls_per_s": 19.998,
+      "during_traffic": {
+        "journal": 1719,
+        "model": 5
+      },
+      "elapsed_seconds": 60.0,
+      "end_fixture_MiB": 12.89,
+      "idle_seconds": null,
+      "inputs": {
+        "active_limit": null,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": null,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 20.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "active fixture changed",
+        "missing observations",
+        "incorrect observations per class",
+        "too short",
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "lost feedback, active seeds or model during traffic",
+        "automatic catch-up unverified",
+        "incomplete maintenance samples",
+        "advance insufficient samples",
+        "capture insufficient samples",
+        "exact insufficient samples",
+        "put insufficient samples",
+        "save insufficient samples",
+        "transition insufficient samples"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "lost feedback, active seeds or model during traffic",
+        "automatic catch-up unverified",
+        "incomplete maintenance samples"
+      ],
+      "missing_receipts": 0,
+      "observations": 1200,
+      "peak": 1,
+      "peak_WAL_MiB": 4.72,
+      "peak_eligible_age": 8,
+      "peak_model_age": 17,
+      "post_policy": null,
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "default20.json",
+      "save_ms": {
+        "n": 200,
+        "p50": 7.382,
+        "p95": 15.008,
+        "p99": 18.909
+      },
+      "scheduled": 72006,
+      "seeds": {
+        "active": 27,
+        "archived": 53
+      },
+      "settle_seconds": 5.652,
+      "solver": "python",
+      "stopped": [
+        "changed seed lifecycle or lost latent model"
+      ],
+      "tracked_receipts": 200,
+      "verified_writes": 1000,
+      "verified_writes_per_second": 16.665
+    },
+    "default60": {
+      "automatic_catchup": true,
+      "calls_per_s": 60.0,
+      "during_traffic": {
+        "journal": 9096,
+        "model": 8
+      },
+      "elapsed_seconds": 99.99,
+      "end_fixture_MiB": 54.86,
+      "idle_seconds": 21.65,
+      "inputs": {
+        "active_limit": null,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": null,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 60.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "active fixture changed",
+        "too short",
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified"
+      ],
+      "missing_receipts": 0,
+      "observations": 6000,
+      "peak": 5,
+      "peak_WAL_MiB": 6.25,
+      "peak_eligible_age": 4,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "default60.json",
+      "save_ms": {
+        "n": 1000,
+        "p50": 7.135,
+        "p95": 16.517,
+        "p99": 29.283
+      },
+      "scheduled": 6000,
+      "seeds": {
+        "archived": 80
+      },
+      "settle_seconds": 12.838,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 1000,
+      "verified_writes": 5000,
+      "verified_writes_per_second": 50.003
+    },
+    "grouped-solver20": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 168749.5,
+        "median_live_events": 196.0,
+        "median_pending_terms": 1636.5,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 95.44,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.2,
+          "p95": 15.002,
+          "p99": 22.24
+        },
+        "start_delay_p99_ms": 0.898
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 172228.0,
+        "median_live_events": 196.5,
+        "median_pending_terms": 1587.0,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 149.155,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.318,
+          "p95": 17.059,
+          "p99": 37.41
+        },
+        "start_delay_p99_ms": 8.287
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 20.0,
+      "during_traffic": {
+        "journal": 110410,
+        "model": 295
+      },
+      "elapsed_seconds": 3600.26,
+      "end_fixture_MiB": 610.92,
+      "idle_seconds": 6.85,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 20.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 72006,
+      "peak": 4,
+      "peak_WAL_MiB": 16.11,
+      "peak_eligible_age": 12,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "grouped-solver20.json",
+      "save_ms": {
+        "n": 12001,
+        "p50": 7.3,
+        "p95": 16.477,
+        "p99": 29.102
+      },
+      "scheduled": 72006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 2.978,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 12001,
+      "verified_writes": 60005,
+      "verified_writes_per_second": 16.667
+    },
+    "grouped20": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 168483.0,
+        "median_live_events": 195.5,
+        "median_pending_terms": 2634.0,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 97.24,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.223,
+          "p95": 14.229,
+          "p99": 20.315
+        },
+        "start_delay_p99_ms": 0.67
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0.017,
+        "median_journal_queue_bytes": 178278.0,
+        "median_live_events": 197.5,
+        "median_pending_terms": 2586.5,
+        "peak_sampled_outstanding": 2,
+        "sampled_journal_median_ms": 147.64,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.333,
+          "p95": 16.956,
+          "p99": 41.02
+        },
+        "start_delay_p99_ms": 4.222
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 20.0,
+      "during_traffic": {
+        "journal": 110357,
+        "model": 297
+      },
+      "elapsed_seconds": 3600.26,
+      "end_fixture_MiB": 611.12,
+      "idle_seconds": 306.8,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 20.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "queue exceeded client count"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 72006,
+      "peak": 5,
+      "peak_WAL_MiB": 15.24,
+      "peak_eligible_age": 10,
+      "peak_model_age": 17,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "grouped20.json",
+      "save_ms": {
+        "n": 12001,
+        "p50": 7.288,
+        "p95": 16.141,
+        "p99": 27.587
+      },
+      "scheduled": 72006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 15.635,
+      "solver": "python",
+      "stopped": [],
+      "tracked_receipts": 12001,
+      "verified_writes": 60005,
+      "verified_writes_per_second": 16.667
+    },
+    "repeat-existing10": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 176733.5,
+        "median_live_events": 195.0,
+        "median_pending_terms": 1371.0,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 79.05,
+        "samples": 180,
+        "save_ms": {
+          "n": 1800,
+          "p50": 7.032,
+          "p95": 13.36,
+          "p99": 17.936
+        },
+        "start_delay_p99_ms": 0.432
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 185108.5,
+        "median_live_events": 198.0,
+        "median_pending_terms": 1361.0,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 106.835,
+        "samples": 180,
+        "save_ms": {
+          "n": 1800,
+          "p50": 6.967,
+          "p95": 13.5,
+          "p99": 17.439
+        },
+        "start_delay_p99_ms": 0.421
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 10.0,
+      "during_traffic": {
+        "journal": 51833,
+        "model": 298
+      },
+      "elapsed_seconds": 3600.5,
+      "end_fixture_MiB": 268.79,
+      "idle_seconds": 32.35,
+      "inputs": {
+        "active_limit": null,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": null,
+        "mix": "exact,capture,put,advance,save",
+        "pace_model": true,
+        "rate": 10.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 36006,
+      "peak": 1,
+      "peak_WAL_MiB": 8.03,
+      "peak_eligible_age": 18,
+      "peak_model_age": 21,
+      "post_policy": "completed",
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "repeat-existing10.json",
+      "save_ms": {
+        "n": 7201,
+        "p50": 7.05,
+        "p95": 13.952,
+        "p99": 18.971
+      },
+      "scheduled": 36006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 15.368,
+      "solver": "python",
+      "stopped": [],
+      "tracked_receipts": 7202,
+      "verified_writes": 28804,
+      "verified_writes_per_second": 8.0
+    },
+    "repeat-sized10": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 169490.5,
+        "median_live_events": 193.5,
+        "median_pending_terms": 1271.5,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 85.745,
+        "samples": 180,
+        "save_ms": {
+          "n": 1500,
+          "p50": 7.483,
+          "p95": 13.288,
+          "p99": 18.205
+        },
+        "start_delay_p99_ms": 0.431
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 167980.0,
+        "median_live_events": 193.0,
+        "median_pending_terms": 1286.5,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 118.02,
+        "samples": 180,
+        "save_ms": {
+          "n": 1500,
+          "p50": 7.543,
+          "p95": 17.522,
+          "p99": 40.703
+        },
+        "start_delay_p99_ms": 7.182
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 10.0,
+      "during_traffic": {
+        "journal": 55235,
+        "model": 297
+      },
+      "elapsed_seconds": 3600.51,
+      "end_fixture_MiB": 304.64,
+      "idle_seconds": 44.38,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 10.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 36006,
+      "peak": 1,
+      "peak_WAL_MiB": 7.46,
+      "peak_eligible_age": 17,
+      "peak_model_age": 17,
+      "post_policy": "completed",
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "repeat-sized10.json",
+      "save_ms": {
+        "n": 6001,
+        "p50": 7.543,
+        "p95": 15.841,
+        "p99": 24.662
+      },
+      "scheduled": 36006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 6.398,
+      "solver": "python",
+      "stopped": [],
+      "tracked_receipts": 6001,
+      "verified_writes": 30005,
+      "verified_writes_per_second": 8.334
+    },
+    "sized20": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 169656.5,
+        "median_live_events": 196.0,
+        "median_pending_terms": 2647.5,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 100.41,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.352,
+          "p95": 14.925,
+          "p99": 22.202
+        },
+        "start_delay_p99_ms": 1.435
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0.006,
+        "median_journal_queue_bytes": 185793.5,
+        "median_live_events": 200.0,
+        "median_pending_terms": 2709.0,
+        "peak_sampled_outstanding": 1,
+        "sampled_journal_median_ms": 148.1,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.606,
+          "p95": 20.77,
+          "p99": 90.565
+        },
+        "start_delay_p99_ms": 25.761
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 20.0,
+      "during_traffic": {
+        "journal": 110357,
+        "model": 295
+      },
+      "elapsed_seconds": 3600.26,
+      "end_fixture_MiB": 611.17,
+      "idle_seconds": 171.25,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 20.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified"
+      ],
+      "missing_receipts": 0,
+      "observations": 72006,
+      "peak": 5,
+      "peak_WAL_MiB": 14.89,
+      "peak_eligible_age": 12,
+      "peak_model_age": 18,
+      "post_policy": "skipped",
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "sized20.json",
+      "save_ms": {
+        "n": 12001,
+        "p50": 7.405,
+        "p95": 17.316,
+        "p99": 49.634
+      },
+      "scheduled": 72006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 21.362,
+      "solver": "python",
+      "stopped": [],
+      "tracked_receipts": 12001,
+      "verified_writes": 60005,
+      "verified_writes_per_second": 16.667
+    },
+    "solver100": {
+      "automatic_catchup": true,
+      "calls_per_s": 99.987,
+      "during_traffic": {
+        "journal": 263814,
+        "model": 142
+      },
+      "elapsed_seconds": 1735.23,
+      "end_fixture_MiB": 1644.76,
+      "idle_seconds": null,
+      "inputs": {
+        "active_limit": 81920,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 81920,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 100.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "missing observations",
+        "incorrect observations per class",
+        "too short",
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "incomplete maintenance samples"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified",
+        "stopped before completion",
+        "incomplete maintenance samples"
+      ],
+      "missing_receipts": 0,
+      "observations": 173500,
+      "peak": 179,
+      "peak_WAL_MiB": 149.29,
+      "peak_eligible_age": 15,
+      "peak_model_age": 15,
+      "post_policy": null,
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "solver100.json",
+      "save_ms": {
+        "n": 28916,
+        "p50": 10.068,
+        "p95": 89.847,
+        "p99": 435.001
+      },
+      "scheduled": 360006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 6.046,
+      "solver": "native_worker",
+      "stopped": [
+        "persistent client backlog"
+      ],
+      "tracked_receipts": 28917,
+      "verified_writes": 144583,
+      "verified_writes_per_second": 83.322
+    },
+    "solver20": {
+      "0": {
+        "mean_sampled_outstanding": 0,
+        "median_journal_queue_bytes": 176855.0,
+        "median_live_events": 198.0,
+        "median_pending_terms": 1586.5,
+        "peak_sampled_outstanding": 0,
+        "sampled_journal_median_ms": 99.52,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.37,
+          "p95": 15.813,
+          "p99": 25.269
+        },
+        "start_delay_p99_ms": 1.209
+      },
+      "2700": {
+        "mean_sampled_outstanding": 0.006,
+        "median_journal_queue_bytes": 178789.5,
+        "median_live_events": 199.5,
+        "median_pending_terms": 1743.5,
+        "peak_sampled_outstanding": 1,
+        "sampled_journal_median_ms": 148.7,
+        "samples": 180,
+        "save_ms": {
+          "n": 3000,
+          "p50": 7.522,
+          "p95": 23.065,
+          "p99": 87.637
+        },
+        "start_delay_p99_ms": 29.166
+      },
+      "automatic_catchup": true,
+      "calls_per_s": 20.0,
+      "during_traffic": {
+        "journal": 110417,
+        "model": 295
+      },
+      "elapsed_seconds": 3600.26,
+      "end_fixture_MiB": 611.36,
+      "idle_seconds": 9.62,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 20.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "queue exceeded client count"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 72006,
+      "peak": 6,
+      "peak_WAL_MiB": 11.83,
+      "peak_eligible_age": 9,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": true,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "solver20.json",
+      "save_ms": {
+        "n": 12001,
+        "p50": 7.371,
+        "p95": 17.737,
+        "p99": 47.73
+      },
+      "scheduled": 72006,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 2.116,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 12001,
+      "verified_writes": 60005,
+      "verified_writes_per_second": 16.667
+    },
+    "solver60": {
+      "automatic_catchup": true,
+      "calls_per_s": 60.0,
+      "during_traffic": {
+        "journal": 9086,
+        "model": 8
+      },
+      "elapsed_seconds": 100.0,
+      "end_fixture_MiB": 54.75,
+      "idle_seconds": 21.65,
+      "inputs": {
+        "active_limit": 16384,
+        "atoms": 80,
+        "clients": 4,
+        "hot_limit": 16384,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 60.0,
+        "stress": false,
+        "value_bytes": 16,
+        "words": 64
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "too short"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 6000,
+      "peak": 3,
+      "peak_WAL_MiB": 6.02,
+      "peak_eligible_age": 4,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "solver60.json",
+      "save_ms": {
+        "n": 1000,
+        "p50": 6.921,
+        "p95": 14.761,
+        "p99": 26.879
+      },
+      "scheduled": 6000,
+      "seeds": {
+        "active": 80
+      },
+      "settle_seconds": 12.643,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 1000,
+      "verified_writes": 5000,
+      "verified_writes_per_second": 50.001
+    },
+    "stress100": {
+      "automatic_catchup": true,
+      "calls_per_s": 99.978,
+      "during_traffic": {
+        "journal": 9728,
+        "model": 5
+      },
+      "elapsed_seconds": 60.01,
+      "end_fixture_MiB": 144.63,
+      "idle_seconds": 63.01,
+      "inputs": {
+        "active_limit": 2048,
+        "atoms": 800,
+        "clients": 4,
+        "hot_limit": 2048,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 100.0,
+        "stress": true,
+        "value_bytes": 16,
+        "words": 640
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "active fixture changed",
+        "too short",
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified"
+      ],
+      "missing_receipts": 0,
+      "observations": 6000,
+      "peak": 19,
+      "peak_WAL_MiB": 16.25,
+      "peak_eligible_age": 2,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "stress100.json",
+      "save_ms": {
+        "n": 1000,
+        "p50": 9.623,
+        "p95": 61.875,
+        "p99": 128.3
+      },
+      "scheduled": 6000,
+      "seeds": {
+        "active": 614,
+        "archived": 186
+      },
+      "settle_seconds": 5.096,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 1000,
+      "verified_writes": 5000,
+      "verified_writes_per_second": 83.315
+    },
+    "stress160": {
+      "automatic_catchup": true,
+      "calls_per_s": 99.981,
+      "during_traffic": {
+        "journal": 9728,
+        "model": 5
+      },
+      "elapsed_seconds": 60.01,
+      "end_fixture_MiB": 144.66,
+      "idle_seconds": 63.24,
+      "inputs": {
+        "active_limit": 2048,
+        "atoms": 800,
+        "clients": 4,
+        "hot_limit": 2048,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 100.0,
+        "stress": true,
+        "value_bytes": 160,
+        "words": 640
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "active fixture changed",
+        "too short",
+        "queue exceeded client count",
+        "post-policy retention or catch-up unverified"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [
+        "post-policy retention or catch-up unverified"
+      ],
+      "missing_receipts": 0,
+      "observations": 6000,
+      "peak": 19,
+      "peak_WAL_MiB": 15.28,
+      "peak_eligible_age": 2,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "stress160.json",
+      "save_ms": {
+        "n": 1000,
+        "p50": 9.339,
+        "p95": 51.558,
+        "p99": 129.146
+      },
+      "scheduled": 6000,
+      "seeds": {
+        "active": 614,
+        "archived": 186
+      },
+      "settle_seconds": 5.091,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 1000,
+      "verified_writes": 5000,
+      "verified_writes_per_second": 83.317
+    },
+    "stress4096": {
+      "automatic_catchup": true,
+      "calls_per_s": 99.988,
+      "during_traffic": {
+        "journal": 9728,
+        "model": 5
+      },
+      "elapsed_seconds": 60.01,
+      "end_fixture_MiB": 148.28,
+      "idle_seconds": 62.61,
+      "inputs": {
+        "active_limit": 4096,
+        "atoms": 800,
+        "clients": 4,
+        "hot_limit": 4096,
+        "mix": "exact,capture,put,transition,advance,save",
+        "pace_model": true,
+        "rate": 100.0,
+        "stress": true,
+        "value_bytes": 160,
+        "words": 640
+      },
+      "invalid_commits": 0,
+      "issues_1h": [
+        "too short",
+        "queue exceeded client count"
+      ],
+      "journal": "ok",
+      "latent_tokens": 300,
+      "maintenance": [],
+      "missing_receipts": 0,
+      "observations": 6000,
+      "peak": 21,
+      "peak_WAL_MiB": 14.55,
+      "peak_eligible_age": 2,
+      "peak_model_age": 13,
+      "post_policy": "completed",
+      "before_grouped_inputs": false,
+      "replay": "ok",
+      "request_failures": {},
+      "run": "stress4096.json",
+      "save_ms": {
+        "n": 1000,
+        "p50": 13.73,
+        "p95": 87.127,
+        "p99": 158.362
+      },
+      "scheduled": 6000,
+      "seeds": {
+        "active": 800
+      },
+      "settle_seconds": 5.089,
+      "solver": "native_worker",
+      "stopped": [],
+      "tracked_receipts": 1000,
+      "verified_writes": 5000,
+      "verified_writes_per_second": 83.324
+    }
+  },
+  "units": "Time windows 0 and 2700 cover the first and last 900 scheduled seconds. Each uses 180 scheduled samples. All write counts cover verified logical writes."
+}

@@ -1,0 +1,99 @@
+--- a/src/amos/store.py
++++ b/src/amos/store.py
+@@ -398,17 +398,16 @@
+         optional_cache_only = all(kind == "packet" for kind, _ in effects)
+         writer = self.writer_status()
+         remaining = remaining_seconds()
+-        if optional_cache_only and (
++        skip_cache = optional_cache_only and (
+             writer.get("active_lane") is not None
+             or int(writer.get("waiting", 0) or 0) > 0
+             or (remaining is not None and remaining <= 0.25)
+-        ):
+-            return
++        )
+         with self.transaction(lane="read_effect") as conn:
+             current_graph_version = self.graph_version()
+             for effect_kind, payload in effects:
+                 graph_version = int(payload["graph_version"])
+-                if effect_kind == "packet" and graph_version == current_graph_version:
++                if not skip_cache and effect_kind == "packet" and graph_version == current_graph_version:
+                     self.cache_packet(
+                         conn,
+                         packet_id=str(payload["packet_id"]),
+@@ -3111,6 +3110,19 @@
+             "updated_at": updated_at,
+         }
+
++    def model_readiness(self):
++        # Probe only. Check if any term frequencies diverged from the retained model.
++        record = json.loads(self.get_meta("reference_model"))
++        return {
++            "input_at": record["at"],
++            "published_graph_version": record["revision"],
++            "pending_term_changes": int(
++                self.token_document_frequencies() != record["frequencies"]
++                or self.atom_text_document_count() != record["documents"]
++            ),
++            "latent_tokens": len(self.list_token_latent_vectors()),
++        }
++
+     def list_token_latent_vectors(
+         self, *, graph_version: int | None = None
+     ) -> dict[str, list[float]]:
+--- a/src/amos/index_service.py
++++ b/src/amos/index_service.py
+@@ -1,5 +1,6 @@
+ """IndexService implementation for the AMOS service facade."""
+
++import json
+ import threading
+ from collections.abc import Callable
+
+@@ -385,8 +386,13 @@
+
+         def load_snapshot() -> Mapping[str, Any]:
+             check_deadline("vector_model_document_frequencies")
+-            document_count = self.store.atom_text_document_count()
+-            document_frequencies = self.store.token_document_frequencies()
++            pinned = json.loads(self.store.get_meta("reference_model") or "null")
++            if pinned and pinned["revision"] == vector_graph_version:
++                document_count = pinned["documents"]
++                document_frequencies = pinned["frequencies"]
++            else:
++                document_count = self.store.atom_text_document_count()
++                document_frequencies = self.store.token_document_frequencies()
+             check_deadline("vector_model_latent_vectors")
+             latent_vectors = self.store.list_token_latent_vectors(
+                 graph_version=vector_graph_version
+@@ -529,6 +535,7 @@
+         # SQLite's single-writer slot, and publish only if the base revision is
+         # still current when the final short write transaction begins.
+         with self.store.read_snapshot():
++            input_at = utc_now()
+             build_revision = self.store.memory_revision()
+             planned_graph_version = (
+                 int(build_revision["graph_version"]) + publish_revision_offset
+@@ -542,10 +549,22 @@
+             atom_count = self.store.atom_count()
+             token_count = self.store.atom_text_index_count()
+             edge_count = self.store.edge_count()
++            pinned = json.dumps({
++                "at": input_at, "revision": planned_graph_version,
++                "documents": self.store.atom_text_document_count(),
++                "frequencies": self.store.token_document_frequencies(),
++            })
+
+         with self.store.transaction() as conn:
+             publish_revision = self.store.memory_revision()
+             coherent = publish_revision == build_revision
++            if not coherent:
++                return {
++                    "status": "stale", "graph_version": publish_revision["graph_version"],
++                    "base_revision": build_revision, "publish_revision": publish_revision,
++                    "indexes": self.store.list_derived_index_metadata(),
++                }
++            self.store._set_meta(conn, "reference_model", pinned)
+             published_graph_version = (
+                 planned_graph_version
+                 if coherent

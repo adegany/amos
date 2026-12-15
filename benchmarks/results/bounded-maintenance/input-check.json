@@ -1,0 +1,110 @@
+[
+  {
+    "history": 5000,
+    "rows": {
+      "occurrences": 8363,
+      "bytes": 639993,
+      "read_ms": 10.8,
+      "encode_ms": 2.71,
+      "worker_ms": 5675.55
+    },
+    "documents": {
+      "occurrences": 8363,
+      "bytes": 103630,
+      "read_ms": 6.01,
+      "encode_ms": 0.23,
+      "worker_ms": 5591.95
+    },
+    "native": {
+      "occurrences": 8363,
+      "bytes": 103630,
+      "read_ms": 6.12,
+      "encode_ms": 0.24,
+      "worker_ms": 876.09
+    },
+    "scan_ms": 2.36,
+    "ids_ms": 0.057,
+    "equal": true
+  },
+  {
+    "history": 25000,
+    "rows": {
+      "occurrences": 32534,
+      "bytes": 2855058,
+      "read_ms": 67.36,
+      "encode_ms": 13.91,
+      "worker_ms": 5604.76
+    },
+    "documents": {
+      "occurrences": 32534,
+      "bytes": 361762,
+      "read_ms": 52.5,
+      "encode_ms": 1.21,
+      "worker_ms": 5705.44
+    },
+    "native": {
+      "occurrences": 32534,
+      "bytes": 361762,
+      "read_ms": 46.79,
+      "encode_ms": 0.83,
+      "worker_ms": 927.53
+    },
+    "scan_ms": 12.781,
+    "ids_ms": 0.093,
+    "equal": true
+  },
+  {
+    "history": 55000,
+    "rows": {
+      "occurrences": 69327,
+      "bytes": 6221393,
+      "read_ms": 161.26,
+      "encode_ms": 32.08,
+      "worker_ms": 5790.78
+    },
+    "documents": {
+      "occurrences": 69327,
+      "bytes": 755573,
+      "read_ms": 107.74,
+      "encode_ms": 2.64,
+      "worker_ms": 5492.64
+    },
+    "native": {
+      "occurrences": 69327,
+      "bytes": 755573,
+      "read_ms": 112.11,
+      "encode_ms": 1.76,
+      "worker_ms": 937.79
+    },
+    "scan_ms": 26.358,
+    "ids_ms": 0.065,
+    "equal": true
+  },
+  {
+    "history": 100000,
+    "rows": {
+      "occurrences": 124141,
+      "bytes": 11239558,
+      "read_ms": 313.93,
+      "encode_ms": 55.62,
+      "worker_ms": 5578.98
+    },
+    "documents": {
+      "occurrences": 124141,
+      "bytes": 1342203,
+      "read_ms": 185.84,
+      "encode_ms": 4.43,
+      "worker_ms": 5616.88
+    },
+    "native": {
+      "occurrences": 124141,
+      "bytes": 1342203,
+      "read_ms": 202.61,
+      "encode_ms": 2.99,
+      "worker_ms": 1059.99
+    },
+    "scan_ms": 47.869,
+    "ids_ms": 0.066,
+    "equal": true
+  }
+]
