@@ -1,9 +1,10 @@
 """DiagnosticsService implementation for the AMOS service facade."""
 
 import math
+from typing import Any
 
-from ._service_support import Any, digest
 from .journal_replay import empty_replay_state, replay_events
+from .schemas import digest
 from .store import migrated_edge_derivation
 
 

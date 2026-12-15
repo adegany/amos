@@ -1,25 +1,25 @@
 """PolicyService implementation for the AMOS service facade."""
 
+import json
+import math
+import threading
+from typing import Any, Mapping, Sequence
+
 from ._service_support import (
-    Any,
     DEFAULT_MEMORY_POLICY,
-    Mapping,
-    Sequence,
-    ValidationError,
+    maintenance_scope_visible,
+    scope_visible,
+)
+from .errors import ValidationError
+from .maintenance import covered_source_refs, maintenance_hints_from_atom
+from .schemas import (
+    CONSTITUTIONAL_ATOM_TYPES,
     canonical_json,
     digest,
-    json,
-    maintenance_scope_visible,
-    math,
     normalize_atom,
-    scope_visible,
     stable_id,
-    threading,
     utc_now,
 )
-from .maintenance import covered_source_refs, maintenance_hints_from_atom
-from .schemas import CONSTITUTIONAL_ATOM_TYPES
-
 
 GOVERNANCE_MAINTENANCE_PROTECTED_TYPES = {
     *CONSTITUTIONAL_ATOM_TYPES,

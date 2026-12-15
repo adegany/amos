@@ -1,6 +1,10 @@
 """CapacityService implementation for the AMOS service facade."""
 
-from ._service_support import Any, Mapping, ValidationError, canonical_json, json
+import json
+from typing import Any, Mapping
+
+from .errors import ValidationError
+from .schemas import canonical_json
 
 
 class CapacityService:

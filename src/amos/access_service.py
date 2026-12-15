@@ -1,13 +1,9 @@
 """AccessService implementation for the AMOS service facade."""
 
-from ._service_support import (
-    AccessDenied,
-    Any,
-    IdempotencyConflict,
-    Mapping,
-    digest,
-    utc_now,
-)
+from typing import Any, Mapping
+
+from .errors import AccessDenied, IdempotencyConflict
+from .schemas import digest, utc_now
 
 
 class AccessService:
@@ -34,7 +30,10 @@ class AccessService:
         existing = self.store.get_idempotency(conn, actor, idempotency_key)
         if existing is None:
             return None
-        if existing["payload_digest"] != (payload_digest or digest(payload)):
+        return self._replay_idempotency(existing, idempotency_key, payload_digest or digest(payload))
+
+    def _replay_idempotency(self, existing, idempotency_key, payload_digest):
+        if existing["payload_digest"] != payload_digest:
             raise IdempotencyConflict(
                 f"idempotency key reused with different payload: {idempotency_key}"
             )

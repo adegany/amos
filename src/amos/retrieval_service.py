@@ -1,6 +1,8 @@
 """RetrievalService implementation for the AMOS service facade."""
 
+import re
 import time
+from typing import Any, Mapping, Sequence
 
 from ._service_support import (
     ATTENTION_POLICY_ID,
@@ -9,25 +11,23 @@ from ._service_support import (
     LOW_HEALTH_STATES,
     RETRIEVAL_RECENCY_HORIZON_SECONDS,
     RETRIEVAL_WEIGHTS,
-    SCHEMA_VERSION,
     SEMANTIC_MATCH_THRESHOLD,
-    Any,
-    Mapping,
-    Sequence,
-    ValidationError,
     access_visible,
+    payload_agent_id,
+    scope_visible,
+)
+from .errors import ValidationError
+from .governance_service import GovernanceService
+from .request_context import check_deadline
+from .schemas import (
+    SCHEMA_VERSION,
     canonical_json,
     confidence_score,
-    cosine,
     normalize_atom,
-    payload_agent_id,
-    re,
-    scope_visible,
     stable_id,
     utc_now,
 )
-from .governance_service import GovernanceService
-from .request_context import check_deadline
+from .smp import cosine
 
 
 class _RetrievalStageTimer:
@@ -682,7 +682,6 @@ class RetrievalService:
             else:
                 eligible_atoms.append(atom)
         timer.checkpoint("retrieval_candidate_filter")
-        eligible_atom_ids = {str(atom["id"]) for atom in eligible_atoms}
         latent_candidate_ids = self._latent_retrieval_candidates(
             eligible_atoms,
             cue_vectors=cue_vectors,

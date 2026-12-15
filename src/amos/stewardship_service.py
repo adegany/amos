@@ -1,31 +1,27 @@
 """StewardshipService implementation for the AMOS service facade."""
 
 from heapq import nsmallest
+from typing import Any, Mapping, Sequence
 
 from ._service_support import (
-    Any,
-    EvidenceWindow,
+    HIGH_RISK_MAINTENANCE,
+    maintenance_scope_visible,
+    scope_visible,
+)
+from .maintenance import (
     GENERIC_GRAPH_PROCESSOR_ID,
     GENERIC_GRAPH_PROCESSOR_VERSION,
-    HIGH_RISK_MAINTENANCE,
-    MaintenanceProcessor,
-    MaintenanceWindowRequest,
-    Mapping,
     SEMANTIC_RELATION_PROCESSOR_ID,
     SEMANTIC_RELATION_PROCESSOR_VERSION,
-    Sequence,
-    digest,
+    EvidenceWindow,
+    MaintenanceProcessor,
+    MaintenanceWindowRequest,
     coerce_window_request,
     load_maintenance_processor,
-    maintenance_scope_visible,
-    normalize_atom,
-    normalize_relation,
     proposal_is_auto_committable,
-    scope_visible,
     semantic_relation_proposals_from_facets,
-    stable_id,
-    utc_now,
 )
+from .schemas import digest, normalize_atom, normalize_relation, stable_id, utc_now
 
 
 class StewardshipService:

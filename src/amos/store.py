@@ -29,6 +29,7 @@ from .schemas import (
     SCHEMA_VERSION, canonical_json, canonical_with_payload, digest, digest_json, utc_now,
 )
 
+
 @dataclass(frozen=True)
 class TokenDocuments:
     """Pinned token lists in atom-id order. The LSA solver only needs membership."""
@@ -38,12 +39,6 @@ class TokenDocuments:
 
     def __len__(self):
         return self.count
-
-    def __iter__(self):
-        for number, encoded in enumerate(self.documents):
-            document = str(number)
-            for token in json.loads(encoded):
-                yield document, token
 
 
 JSON_COLUMNS = {
@@ -1849,8 +1844,9 @@ class SQLiteStore:
     def insert_evidence(
         self, conn: sqlite3.Connection, evidence: Mapping[str, Any], event_id: str,
         *, _encoded_payload: str | None = None,
-    ) -> None:
-        conn.execute(
+    ) -> bool:
+        """Return whether this statement inserted the evidence row."""
+        cursor = conn.execute(
             """
             INSERT INTO amos_evidence(
                 evidence_id, schema_version, source_type, source_ref, payload,
@@ -1873,6 +1869,7 @@ class SQLiteStore:
                 event_id,
             ),
         )
+        return cursor.rowcount == 1
 
     def list_evidence(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -1911,6 +1908,20 @@ class SQLiteStore:
     def get_atom(self, atom_id: str) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM amos_atoms WHERE id = ?", (atom_id,)).fetchone()
         return None if row is None else self._row_dict(row)
+
+    def any_reference_exists(self, refs: Sequence[str]) -> bool:
+        """Check both namespaces, including deleted atoms, without reading metadata."""
+        for start in range(0, len(refs), 128):
+            batch = refs[start:start + 128]
+            placeholders = ",".join("?" for _ in batch)
+            row = self.conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM amos_atoms WHERE id IN ({placeholders})) "
+                f"OR EXISTS(SELECT 1 FROM amos_evidence WHERE evidence_id IN ({placeholders}))",
+                (*batch, *batch),
+            ).fetchone()
+            if row[0]:
+                return True
+        return False
 
     def reference_records(
         self, refs: Sequence[str]

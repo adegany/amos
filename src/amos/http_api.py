@@ -44,58 +44,71 @@ OBSERVATION_PATHS = frozenset({
 })
 
 
-class _FairAdmission:
-    """Bounded priority admission with FIFO classes and starvation control."""
+class _PriorityWaiters:
+    """FIFO within each class with a bounded burst of interactive requests."""
 
-    def __init__(self, capacity: int, *, interactive_burst_limit: int = 4):
-        self.capacity = max(1, int(capacity))
+    def __init__(self, capacity: int, *, interactive_burst_limit: int):
+        self.capacity = capacity
         self.interactive_burst_limit = max(1, int(interactive_burst_limit))
         self._condition = threading.Condition()
         self._interactive_waiters: deque[object] = deque()
         self._standard_waiters: deque[object] = deque()
-        self._active = 0
         self._consecutive_interactive = 0
 
-    def _next_waiter(self) -> object | None:
-        if self._interactive_waiters and (
-            not self._standard_waiters
-            or self._consecutive_interactive < self.interactive_burst_limit
-        ):
-            return self._interactive_waiters[0]
-        if self._standard_waiters:
-            return self._standard_waiters[0]
-        if self._interactive_waiters:
-            return self._interactive_waiters[0]
-        return None
+    def _has_capacity(self) -> bool:
+        raise NotImplementedError
 
-    def acquire(
-        self, *, timeout: float, request_class: str = "standard"
-    ) -> bool:
-        deadline = time.monotonic() + max(0.0, float(timeout))
+    def _wait_locked(self, interactive: bool, deadline: float) -> bool:
+        # The caller holds the same condition until it takes the resource.
         waiter = object()
-        interactive = str(request_class).casefold() == "interactive"
-        queue_for_class = (
-            self._interactive_waiters if interactive else self._standard_waiters
-        )
+        queue = self._interactive_waiters if interactive else self._standard_waiters
+        queue.append(waiter)
+        while True:
+            prefer_interactive = self._interactive_waiters and (
+                not self._standard_waiters
+                or self._consecutive_interactive < self.interactive_burst_limit
+            )
+            preferred = self._interactive_waiters if prefer_interactive else self._standard_waiters
+            if preferred[0] is waiter and self._has_capacity():
+                queue.popleft()
+                self._consecutive_interactive = self._consecutive_interactive + 1 if interactive else 0
+                self._condition.notify_all()
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                queue.remove(waiter)
+                self._condition.notify_all()
+                return False
+            self._condition.wait(timeout=remaining)
+
+    def _status_locked(self) -> dict[str, int | str]:
+        return {
+            "policy": "interactive_priority_bounded_burst",
+            "capacity": self.capacity,
+            "waiting": len(self._interactive_waiters) + len(self._standard_waiters),
+            "waiting_interactive": len(self._interactive_waiters),
+            "waiting_standard": len(self._standard_waiters),
+            "interactive_burst_limit": self.interactive_burst_limit,
+            "consecutive_interactive": self._consecutive_interactive,
+        }
+
+
+class _FairAdmission(_PriorityWaiters):
+    """Bound the number of requests admitted to heavy or observation work."""
+
+    def __init__(self, capacity: int, *, interactive_burst_limit: int = 4):
+        super().__init__(max(1, int(capacity)), interactive_burst_limit=interactive_burst_limit)
+        self._active = 0
+
+    def _has_capacity(self) -> bool:
+        return self._active < self.capacity
+
+    def acquire(self, *, timeout: float, request_class: str = "standard") -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._condition:
-            queue_for_class.append(waiter)
-            while (
-                self._next_waiter() is not waiter
-                or self._active >= self.capacity
-            ):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    queue_for_class.remove(waiter)
-                    self._condition.notify_all()
-                    return False
-                self._condition.wait(timeout=remaining)
-            queue_for_class.popleft()
+            if not self._wait_locked(str(request_class).casefold() == "interactive", deadline):
+                return False
             self._active += 1
-            if interactive:
-                self._consecutive_interactive += 1
-            else:
-                self._consecutive_interactive = 0
-            self._condition.notify_all()
             return True
 
     def release(self) -> None:
@@ -105,18 +118,57 @@ class _FairAdmission:
 
     def status(self) -> dict[str, int | str]:
         with self._condition:
+            return {**self._status_locked(), "active": self._active}
+
+
+class _FairServicePool(_PriorityWaiters):
+    """Use the same priority policy when lending independent AMOS connections."""
+
+    def __init__(self, services: list[Amos], *, interactive_burst_limit: int = 4):
+        if not services:
+            raise ValueError("service pool requires at least one service")
+        super().__init__(len(services), interactive_burst_limit=interactive_burst_limit)
+        self._available: deque[Amos] = deque(services)
+        self._active_interactive = 0
+        self._active_standard = 0
+
+    def _has_capacity(self) -> bool:
+        return bool(self._available)
+
+    def acquire(self, *, timeout: float, request_class: str = "standard") -> Amos | None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        interactive = str(request_class).casefold() == "interactive"
+        with self._condition:
+            if not self._wait_locked(interactive, deadline):
+                return None
+            if interactive:
+                self._active_interactive += 1
+            else:
+                self._active_standard += 1
+            return self._available.popleft()
+
+    def release(self, service: Amos, *, request_class: str = "standard") -> None:
+        interactive = str(request_class).casefold() == "interactive"
+        with self._condition:
+            self._available.append(service)
+            if interactive:
+                self._active_interactive = max(0, self._active_interactive - 1)
+            else:
+                self._active_standard = max(0, self._active_standard - 1)
+            self._condition.notify_all()
+
+    def qsize(self) -> int:
+        with self._condition:
+            return len(self._available)
+
+    def status(self) -> dict[str, int | str]:
+        with self._condition:
             return {
-                "policy": "interactive_priority_bounded_burst",
-                "capacity": self.capacity,
-                "active": self._active,
-                "waiting": (
-                    len(self._interactive_waiters)
-                    + len(self._standard_waiters)
-                ),
-                "waiting_interactive": len(self._interactive_waiters),
-                "waiting_standard": len(self._standard_waiters),
-                "interactive_burst_limit": self.interactive_burst_limit,
-                "consecutive_interactive": self._consecutive_interactive,
+                **self._status_locked(),
+                "available": len(self._available),
+                "active": self._active_interactive + self._active_standard,
+                "active_interactive": self._active_interactive,
+                "active_standard": self._active_standard,
             }
 
 
@@ -145,103 +197,6 @@ class _SingleFlight:
     def status(self) -> dict[str, int]:
         with self._lock:
             return {"in_flight": len(self._flights)}
-
-
-class _FairServicePool:
-    """Priority-aware access to independent AMOS request connections.
-
-    The heavy-work gate protects CPU and I/O capacity, but every request still
-    needs a service connection.  Keeping a second FIFO queue at that boundary
-    could otherwise place interactive work behind already queued background
-    reads after it had won heavy admission.
-    """
-
-    def __init__(self, services: list[Amos], *, interactive_burst_limit: int = 4):
-        if not services:
-            raise ValueError("service pool requires at least one service")
-        self.capacity = len(services)
-        self.interactive_burst_limit = max(1, int(interactive_burst_limit))
-        self._condition = threading.Condition()
-        self._available: deque[Amos] = deque(services)
-        self._interactive_waiters: deque[object] = deque()
-        self._standard_waiters: deque[object] = deque()
-        self._active_interactive = 0
-        self._active_standard = 0
-        self._consecutive_interactive = 0
-
-    def _next_waiter(self) -> object | None:
-        if self._interactive_waiters and (
-            not self._standard_waiters
-            or self._consecutive_interactive < self.interactive_burst_limit
-        ):
-            return self._interactive_waiters[0]
-        if self._standard_waiters:
-            return self._standard_waiters[0]
-        if self._interactive_waiters:
-            return self._interactive_waiters[0]
-        return None
-
-    def acquire(
-        self, *, timeout: float, request_class: str = "standard"
-    ) -> Amos | None:
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        waiter = object()
-        interactive = str(request_class).casefold() == "interactive"
-        queue_for_class = (
-            self._interactive_waiters if interactive else self._standard_waiters
-        )
-        with self._condition:
-            queue_for_class.append(waiter)
-            while self._next_waiter() is not waiter or not self._available:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    queue_for_class.remove(waiter)
-                    self._condition.notify_all()
-                    return None
-                self._condition.wait(timeout=remaining)
-            queue_for_class.popleft()
-            service = self._available.popleft()
-            if interactive:
-                self._active_interactive += 1
-                self._consecutive_interactive += 1
-            else:
-                self._active_standard += 1
-                self._consecutive_interactive = 0
-            self._condition.notify_all()
-            return service
-
-    def release(self, service: Amos, *, request_class: str = "standard") -> None:
-        interactive = str(request_class).casefold() == "interactive"
-        with self._condition:
-            self._available.append(service)
-            if interactive:
-                self._active_interactive = max(0, self._active_interactive - 1)
-            else:
-                self._active_standard = max(0, self._active_standard - 1)
-            self._condition.notify_all()
-
-    def qsize(self) -> int:
-        with self._condition:
-            return len(self._available)
-
-    def status(self) -> dict[str, int | str]:
-        with self._condition:
-            return {
-                "policy": "interactive_priority_bounded_burst",
-                "capacity": self.capacity,
-                "available": len(self._available),
-                "active": self._active_interactive + self._active_standard,
-                "active_interactive": self._active_interactive,
-                "active_standard": self._active_standard,
-                "waiting": (
-                    len(self._interactive_waiters)
-                    + len(self._standard_waiters)
-                ),
-                "waiting_interactive": len(self._interactive_waiters),
-                "waiting_standard": len(self._standard_waiters),
-                "interactive_burst_limit": self.interactive_burst_limit,
-                "consecutive_interactive": self._consecutive_interactive,
-            }
 
 
 class AmosHTTPServer(ThreadingHTTPServer):

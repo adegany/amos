@@ -199,12 +199,39 @@ def test_http_size_and_idle_body_limits(tmp_path):
             thread.join()
 
 
-def test_isolated_solver_identical_even_for_near_ties():
-    from amos.index_service import _isolated_components, _top_symmetric_components
+@pytest.mark.parametrize("service_pool", [False, True])
+def test_admission_timeout_removes_waiter_and_preserves_capacity(service_pool):
+    from amos.http_api import _FairAdmission, _FairServicePool
 
-    m = [[2.0000000001, 1.05, 0.1], [1.05, 2, 0.1], [0.1, 0.1, 0.95]]
-    kw = dict(count=3, labels=["äpple", "fruit", "green"])
-    assert _isolated_components(m, **kw) == _top_symmetric_components(m, **kw)
+    service = object()
+    gate = _FairServicePool([service]) if service_pool else _FairAdmission(1)
+    first = gate.acquire(timeout=0)
+    assert first is (service if service_pool else True)
+    for request_class in ("interactive", "standard"):
+        assert gate.acquire(timeout=0, request_class=request_class) is (None if service_pool else False)
+        assert gate.status()["waiting"] == 0
+        assert gate.status()["active"] == 1
+    if service_pool:
+        gate.release(first)
+    else:
+        gate.release()
+    assert gate.acquire(timeout=0, request_class="interactive") is first
+    assert gate.status()["consecutive_interactive"] == 1
+
+
+def test_isolated_solver_identical_even_for_near_ties():
+    from amos.index_service import IndexService, _isolated_lsa
+    from amos.store import TokenDocuments
+
+    # Nearly equal document frequencies, repeated tokens and a tied cutoff.
+    docs = [["äpple", "fruit", "fruit"], ["green", "fruit"], ["äpple", "green"]] * 200
+    docs.append(["green", "yellow"])
+    rows = [(str(i), token) for i, doc in enumerate(docs) for token in doc]
+    grouped = TokenDocuments([json.dumps(doc) for doc in docs], len(rows))
+    options = dict(graph_version=1, dimensions=3, max_terms=3)
+    expected = IndexService._compute_lsa_vectors(rows=rows, **options)
+    assert set(expected["vectors"]) == {"äpple", "fruit", "green"}
+    assert _isolated_lsa(rows=grouped, **options) == _isolated_lsa(rows=rows, **options) == expected
 
 
 def test_background_model_progress_under_append_but_never_deletion(

@@ -1,6 +1,7 @@
 """TemporalService implementation for the AMOS service facade."""
 
-from ._service_support import Any, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 
 class TemporalService:

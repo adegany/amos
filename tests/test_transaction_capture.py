@@ -256,6 +256,18 @@ def test_verified_evidence_rejects_collisions_and_rolls_back(amos, monkeypatch, 
     assert bool(amos.store.get_evidence(ref)) == (case == "existing")
 
 
+def test_reference_collision_checks_later_batches_and_deleted_atoms(amos):
+    request = setup(amos)
+    ref = attach_page(request)["evidence_id"]
+    missing = [f"missing-{i}" for i in range(257)]
+    assert not amos.store.any_reference_exists([*missing, ref])
+    amos.commit_memory_transaction(**request)
+    assert amos.store.any_reference_exists([*missing, ref])
+    amos.commit_atom({"type": "belief", "id": "retired", "payload": {"claim": "archived"}})
+    amos.delete_atom("retired", reason="withdrawn")
+    assert amos.store.any_reference_exists([*missing, "retired"])
+
+
 @pytest.mark.parametrize("stage", ["commit_start", "committed"])
 def test_abrupt_exit_and_recovery_after_partitioning(tmp_path, stage):
     path = tmp_path / "abrupt.db"

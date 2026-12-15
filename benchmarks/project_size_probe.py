@@ -8,14 +8,11 @@ import shutil
 import threading
 import time
 from contextlib import closing
-from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import amos
-from amos import smp
 from amos.http_api import AmosHTTPServer
 from cogito.amos import AmosClient
 from cogito.executive.contracts import digest, encoded
@@ -29,30 +26,6 @@ else:
     from project_load import seed
     from write_probe import stats
     from write_workload import ProjectWrites, WriteTrace
-
-
-def hash_probe(service, text, expected):
-    """Compare equal vector outputs with two isolated, bounded hash caches."""
-    results = {}
-    for size in (32768, 131072):
-        cached = lru_cache(maxsize=size)(smp._ngram_hash.__wrapped__)
-        with patch.object(smp, "_ngram_hash", cached):
-            assert service.smp.encode(text) == expected
-            before = cached.cache_info()
-            elapsed = []
-            for _ in range(8):
-                start = time.perf_counter_ns()
-                vector = service.smp.encode(text)
-                elapsed.append(time.perf_counter_ns() - start)
-                assert vector == expected
-            after = cached.cache_info()
-            results[size] = {
-                "ms": stats(elapsed), "same_vector": True,
-                "hits_per_call": (after.hits - before.hits) // len(elapsed),
-                "misses_per_call": (after.misses - before.misses) // len(elapsed),
-                "entries": after.currsize,
-            }
-    return results
 
 
 def index_probe(service, scope):
@@ -88,14 +61,31 @@ def index_probe(service, scope):
     assert service.store.graph_version() == revision
     return {
         "ms": {key: stats(values) for key, values in timings.items()},
-        "hash_cache": hash_probe(service, text, projections["complete"]["vector"]),
         "text_bytes": {key: len(value["text"].encode()) for key, value in projections.items()},
         "same": {key: projections["complete"][key] == projections["without_operations"][key]
                  for key in ("tokens", "text", "vector")},
     }
 
 
-def trial(operations, samples, *, inspect_index=False, compact=False, append=False):
+def seed_completed(records, state, count):
+    """Exercise real progress updates and terminal-run indexing before timing."""
+    criteria = ["Review completed"]
+    definition = records.put("definition", {"definition": {
+        "mission": {"purpose": "Review evidence"}, "deliverables": {"criteria": criteria},
+    }})
+    state["active_configuration_ref"] = records.put("configuration", {"definition_ref": definition})
+    for n in range(count):
+        work, run = f"work-{n}", f"run-{n}"
+        state["work"][work] = records.put("work", {
+            "work_id": work, "run_id": run, "generation": 1, "status": "completed",
+            "item": {"criteria": criteria}, "verification": {"satisfied": True},
+        })
+        state["runs"][run] = records.put("run", {
+            "work_id": work, "run_id": run, "state": "completed", "workflow_ref": f"flow-{n}",
+        })
+
+
+def trial(operations, samples, *, inspect_index=False, compact=False, append=False, completed=None):
     if not __debug__:
         raise ValueError("verification requires assertions")
     with TemporaryDirectory(prefix="amos-project-size-") as tmp:
@@ -128,6 +118,8 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                 with closing(ProjectWrites(path, memory, ("save",), args)) as writes:
                     records = writes.records
                     state, head = records.load("save-0")
+                    if completed is not None:
+                        seed_completed(records, state, completed)
                     state["operations"] = {}
                     for n in range(operations):
                         records.remember(state, str(n), "review", {"step": n},
@@ -136,6 +128,7 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                     # Start from the same actual inline project revision, so
                     # conversion and its first full read are timed separately.
                     records.commit(state, head, actor="load-test", reason="legacy")
+                    progress = state.get("execution_progress_ref")
                     client.compact_project_operations = compact
                     setup_start = time.monotonic()
                     state, head = records.load("save-0")
@@ -184,6 +177,14 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                                 "input_digest": digest({"step": n}), "result": {"record_ref": writes.definition},
                             }
                     assert digest(content) == history
+                    if completed is not None:
+                        assert progress == result["execution_progress_ref"]
+                        assert not result["operational_index"]["open_run_ids"]
+                        snapshot = records.get(progress)
+                        assert len(snapshot["tasks"]) == len(result["runs"]) == len(result["work"]) == completed
+                        assert all(t["satisfied"] and t["work_ref"] == result["work"][k]
+                                   and t["run_ref"] == result["runs"][t["run_id"]]
+                                   for k, t in snapshot["tasks"].items())
                     state_bytes = len(encoded(result).encode())
             finally:
                 client.close()
@@ -209,6 +210,7 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
             return {
                 "operations": operations, "samples": samples, "canonical_state_bytes": state_bytes,
                 "setup_ms": round(setup_ms, 3), "compact": compact, "append": append,
+                **({"completed_work": completed} if completed is not None else {}),
                 "pages_written": pages,
                 "request_bytes_per_save": round(measured_wire[0] / samples),
                 "response_bytes_per_save": round(measured_wire[1] / samples),
@@ -227,10 +229,13 @@ if __name__ == "__main__":
     parser.add_argument("--index-probe", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--append", action="store_true")
+    parser.add_argument("--vary-completed-work", action="store_true",
+                        help="hold 1024 operations constant and vary completed task/run pairs")
     args = parser.parse_args()
     if not 1 <= args.samples <= 256:
         parser.error("select 1 to 256 samples")
     sizes = [0, 32, 256, 1024]
-    print(json.dumps([trial(n, args.samples, inspect_index=args.index_probe,
-                            compact=args.compact, append=args.append)
+    print(json.dumps([trial(1024 if args.vary_completed_work else n, args.samples,
+                            inspect_index=args.index_probe, compact=args.compact,
+                            append=args.append, completed=n if args.vary_completed_work else None)
                       for n in (sizes[::-1] if args.reverse else sizes)]))

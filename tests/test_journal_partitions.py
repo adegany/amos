@@ -16,6 +16,16 @@ from amos.http_api import AmosHTTPServer
 from benchmarks.partition_probe import advance, compact
 
 
+def test_staging_distinguishes_an_absent_chunk_from_an_oversized_chunk(amos, monkeypatch):
+    store = amos.store
+    state = {"atoms": {"item": {"id": "item", "payload": "x" * 1024}}}
+    archive = journal_chunks.stage(store, state)
+    assert journal_chunks.stage(store, state).manifest == archive.manifest
+    monkeypatch.setattr(journal_chunks, "COMPRESSED_LIMIT", 1)
+    with pytest.raises(ValueError, match="missing or oversized"):
+        journal_chunks.stage(store, state)
+
+
 def manifest(store):
     row = store.conn.execute(
         "SELECT state_blob FROM amos_journal_snapshots ORDER BY through_graph_version DESC LIMIT 1"

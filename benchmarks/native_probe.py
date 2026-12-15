@@ -27,7 +27,7 @@ def product_worker(directory):
     original = support._matrix_vector_product
     randoms = random.Random(42)
     for size in (1, 2, 3, 6, 11, 32, 64, 96, 128, 300):
-        def samples():
+        def samples(size=size):
             return [randoms.uniform(-1, 1) * 2 ** randoms.randint(-30, 30) for _ in range(size)]
         matrix = [samples() for _ in range(size)]
         for _ in range(20):
@@ -55,7 +55,7 @@ def product_worker(directory):
         started = time.monotonic()
         result = IndexService._compute_lsa_vectors(**inputs)
         times[name + "_ms"] = round((time.monotonic() - started) * 1000, 2)
-        if not result.get("vectors") or reference is not None and result != reference:
+        if not result.get("vectors") or (reference is not None and result != reference):
             raise ValueError("model mismatch")
         reference = result
     print(json.dumps(dict(times, revision=inputs["graph_version"], vectors=len(result["vectors"]),

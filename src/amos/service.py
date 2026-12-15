@@ -10,27 +10,24 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ._service_support import (
-    MaintenanceProcessor,
-    SemanticMaintenanceProcessor,
-    SQLiteStore,
-    default_processor_registry,
-)
 from .access_service import AccessService
 from .capacity_service import CapacityService
 from .continuity_service import ContinuityService
 from .diagnostics_service import DiagnosticsService
 from .errors import BatchTooLarge, ValidationError
-from .schemas import canonical_json
 from .governance_service import GovernanceService
 from .graph_service import GraphService
 from .index_service import IndexService, VectorModelSnapshotCache
+from .maintenance import MaintenanceProcessor, default_processor_registry
 from .mutations_service import MutationService
 from .policy_service import PolicyService
 from .reasoning_service import ReasoningFrameService
 from .request_context import check_deadline
 from .retrieval_service import RetrievalService
+from .schemas import canonical_json
+from .smp import SemanticMaintenanceProcessor
 from .stewardship_service import StewardshipService
+from .store import SQLiteStore
 from .temporal_service import TemporalService
 from .views_service import ViewService
 

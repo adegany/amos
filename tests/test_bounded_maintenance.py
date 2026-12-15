@@ -9,7 +9,8 @@ from dataclasses import replace
 import pytest
 
 from amos import Amos, journal_fold
-from amos._service_support import MaintenanceWindowRequest, scope_visible
+from amos._service_support import scope_visible
+from amos.maintenance import MaintenanceWindowRequest
 from amos.schemas import canonical_json
 from amos.workers import ContinuousMaintenance
 

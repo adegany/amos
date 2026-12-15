@@ -1,26 +1,23 @@
 """MutationService implementation for the AMOS service facade."""
 
 from copy import deepcopy
+from typing import Any, Mapping, Sequence
 
-from ._service_support import (
-    Any,
-    CASConflict,
-    Mapping,
-    Sequence,
-    ValidationError,
-    _structured_ref_list,
-    digest,
-    normalize_atom,
-    stable_id,
-    utc_now,
-)
+from ._service_support import _structured_ref_list
+from .errors import CASConflict, ValidationError
 from .governance_service import GovernanceService
 from .request_context import trace_stage
 from .schemas import (
-    CONSTITUTIONAL_ATOM_TYPES, GOVERNANCE_PAYLOAD_FIELDS,
-    canonical_with_payload, digest_json, prepare_evidence,
+    CONSTITUTIONAL_ATOM_TYPES,
+    GOVERNANCE_PAYLOAD_FIELDS,
+    canonical_with_payload,
+    digest,
+    digest_json,
+    normalize_atom,
+    prepare_evidence,
+    stable_id,
+    utc_now,
 )
-
 
 PROCESS_PROVENANCE_ATOM_TYPES = frozenset({
     "action_outcome",

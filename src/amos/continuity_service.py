@@ -30,8 +30,8 @@ from .schemas import (
     canonical_json,
     digest,
     normalize_atom,
-    normalize_evidence,
     normalize_scope,
+    prepare_evidence,
     stable_id,
     utc_now,
 )
@@ -41,8 +41,6 @@ class ContinuityService:
     """Application-neutral event/head mutation and context compilation."""
 
     TRANSACTION_PROFILE = "amos.memory-transaction.v1"
-    REUSE_SUCCESSOR_INDEX = True
-    COMPACT_NESTED_CAPTURE = True
     WORKSPACE_PROFILE = "amos.cognitive-workspace.v1"
     INTERACTION_PROJECTION_PROFILE = "amos.interaction-projection.v2"
     MEMORY_HEAD_PROFILE = "amos.memory-head.v1"
@@ -71,7 +69,7 @@ class ContinuityService:
         self.store = store
         self.reasoning = reasoning
         self._mark_foreground_activity = access._mark_foreground_activity
-        self._idempotency_hit = access._idempotency_hit
+        self._replay_idempotency = access._replay_idempotency
         self._record_idempotency = access._record_idempotency
         self._capture_event = mutations.capture_event
         self._classify_refs = retrieval.classify_refs
@@ -124,7 +122,7 @@ class ContinuityService:
 
     def _scoped_evidence(
         self, evidence: Mapping[str, Any], scope: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], str]:
         value = dict(evidence)
         supplied_scope = normalize_scope(value.get("scope"))
         if supplied_scope and not self._same_scope(supplied_scope, scope):
@@ -132,7 +130,7 @@ class ContinuityService:
                 "transaction evidence scope must match transaction scope"
             )
         value["scope"] = dict(scope)
-        return normalize_evidence(value)
+        return prepare_evidence(value)
 
     def _validate_head_update(
         self,
@@ -399,14 +397,17 @@ class ContinuityService:
                         "restricted access_policy.visibility"
                     )
 
-    def _prior_transaction(self, conn, actor, key, request):
+    def _prior_transaction(self, conn, actor, key, request, request_digest):
+        if not key:
+            return None
+        existing = self.store.get_idempotency(conn, actor, key)
+        if existing is None:
+            return None
         # Older Jev clients stored the full response in a separate capture.
         # Verify BOTH the original operation and the evidence before accepting
         # an upgrade retry, including after either idempotency row was compacted.
-        if key and request.get("receipt_source_type") and "transaction_capture" not in request:
-            existing = self.store.get_idempotency(conn, actor, key)
-            if existing is None:
-                return None
+        if (existing["payload_digest"] != request_digest
+                and request.get("receipt_source_type") and "transaction_capture" not in request):
             legacy = dict(request)
             source_type = legacy.pop("receipt_source_type")
             if existing["payload_digest"] == digest(legacy):
@@ -446,7 +447,7 @@ class ContinuityService:
                         "receipt_refs": request["receipt_refs"],
                     }
                     result = self._capture_event(
-                        compact_receipt=self.COMPACT_NESTED_CAPTURE,
+                        compact_receipt=True,
                         actor=actor,
                         source_type=source_type,
                         source_ref=key + ":receipt",
@@ -491,11 +492,16 @@ class ContinuityService:
                                 "receipt_id": refs[0],
                                 "legacy": True,
                             }
-        return self._idempotency_hit(conn, actor, key, request)
+        return self._replay_idempotency(existing, key, request_digest)
 
-    def _transaction_capture(self, raw, scope, key):
-        """Bind a keyed capture to its canonical ID, scope and explicit timestamp."""
+    def _verified_evidence(self, raw, scope, key, *, owner=None):
+        """Validate the supplied identity and return the exact bytes to store."""
         capture = self._mapping(raw, "transaction_capture")
+        policy = None
+        if owner is not None:
+            policy = capture.pop("access_policy", None)
+            if policy != {"visibility": [owner], "mutable_by": ["owner"], "sensitivity": "normal"}:
+                raise ValidationError("verified evidence requires actor-only visibility")
         if set(capture) != {"source_type", "source_ref", "payload", "captured_at", "evidence_id"}:
             raise ValidationError("invalid transaction_capture fields")
         for field in ("source_type", "source_ref", "evidence_id", "captured_at"):
@@ -508,11 +514,13 @@ class ContinuityService:
             raise ValidationError("invalid transaction_capture timestamp") from exc
         if timestamp.tzinfo is None:
             raise ValidationError("transaction_capture requires an absolute timestamp")
-        identity = {**capture, "scope": scope}
-        expected = identity.pop("evidence_id")
-        if normalize_evidence(identity)["evidence_id"] != expected:
+        expected = capture.pop("evidence_id")
+        if policy is not None:
+            capture["access_policy"] = policy
+        record, encoded = prepare_evidence({**capture, "scope": scope})
+        if record["evidence_id"] != expected:
             raise ValidationError("transaction_capture evidence identity mismatch")
-        return capture
+        return record, encoded
 
     def _resolve_provenance(self, atoms, scope, read):
         """Classify external references already cited as sources, preserving order."""
@@ -629,7 +637,7 @@ class ContinuityService:
         edge_input = request_payload["edges"]
         head_input = request_payload["head_updates"]
         if transaction_capture is not None:
-            transaction_capture = self._transaction_capture(
+            transaction_capture, _ = self._verified_evidence(
                 request_payload["transaction_capture"], transaction_scope, idempotency_key
             )
         request_digest = digest(request_payload)
@@ -644,7 +652,7 @@ class ContinuityService:
         trace_stage("prepare")
         with self.store.read_snapshot() as conn:
             prior = self._prior_transaction(
-                conn, actor, idempotency_key, request_payload
+                conn, actor, idempotency_key, request_payload, request_digest
             )
             if prior is not None:
                 return prior
@@ -654,24 +662,21 @@ class ContinuityService:
                 )
             model = self.store.model_identity()
             prepared = prepare_atoms()
-            if verify_new_evidence:
-                # Enforce canonical IDs and checksums. Never let a caller
-                # nominate an unrelated record or supply its own checksum.
-                for item in evidence_input:
-                    identity = dict(item)
-                    policy = identity.pop("access_policy", None)
-                    if policy != {"visibility": [actor], "mutable_by": ["owner"], "sensitivity": "normal"}:
-                        raise ValidationError("verified evidence requires actor-only visibility")
-                    self._transaction_capture(identity, transaction_scope, idempotency_key)
-            prepared_evidence = [
-                self._scoped_evidence(item, transaction_scope)
+            evidence_rows = [
+                self._verified_evidence(item, transaction_scope, idempotency_key, owner=actor)
+                if verify_new_evidence else self._scoped_evidence(item, transaction_scope)
                 for item in evidence_input
             ]
+            prepared_evidence = [item for item, _ in evidence_rows]
+            evidence_ids = {str(item["evidence_id"]) for item in prepared_evidence}
+            if len(evidence_ids) != len(prepared_evidence):
+                raise ValidationError("duplicate evidence in transaction")
+            evidence_refs = sorted(evidence_ids)
         trace_stage("prepared")
 
         with self.store.transaction() as conn:
             prior = self._prior_transaction(
-                conn, actor, idempotency_key, request_payload
+                conn, actor, idempotency_key, request_payload, request_digest
             )
             if prior is not None:
                 return prior
@@ -679,30 +684,14 @@ class ContinuityService:
                 request_payload["atoms"], transaction_scope, request_payload["provenance_read"]
             ):
                 raise CASConflict("reference classification changed during preparation")
-            evidence_ids: set[str] = set()
-            for item in prepared_evidence:
-                evidence_id = str(item["evidence_id"])
-                if evidence_id in evidence_ids:
-                    raise ValidationError(
-                        f"duplicate evidence in transaction: {evidence_id}"
-                    )
-                evidence_ids.add(evidence_id)
-
-            if verify_new_evidence:
-                # Recheck both namespaces under the same writer as the CAS.
-                # A byte-identical transaction retry already returned above.
-                refs = sorted(evidence_ids)
-                if (any(atom["id"] in evidence_ids for atom in prepared)
-                        or any(any(self.store.reference_records(refs[i:i+128]).values())
-                               for i in range(0, len(refs), 128))):
-                    raise ValidationError("verified evidence identity already exists")
-
             if transaction_capture is not None:
                 # Match the separate capture's event order and model identity.
                 # A failed guard, CAS or subsequent receipt rolls it back too.
                 ref = transaction_capture["evidence_id"]
-                if (ref in evidence_ids or any(atom["id"] == ref for atom in prepared)
-                        or self.store.reference_records([ref])[ref]):
+                # Check both namespaces under the same writer as the CAS.
+                required = evidence_ids | {ref} if verify_new_evidence else {ref}
+                if (ref in evidence_ids or any(atom["id"] in required for atom in prepared)
+                        or self.store.any_reference_exists(tuple(required))):
                     raise ValidationError("transaction_capture identity already exists")
                 transition = self._capture_event(
                     source_type=transaction_capture["source_type"],
@@ -800,7 +789,7 @@ class ContinuityService:
 
             # A successful CAS mechanically creates the supersession lineage.
             superseded_atoms: list[dict[str, Any]] = []
-            for head, current in zip(projected_heads, current_heads):
+            for head, current in zip(projected_heads, current_heads, strict=True):
                 if head["series_kind"] not in {
                     "assessment_qualification", "authority_record",
                     "discourse_thread", "goal_work", "project_work",
@@ -829,7 +818,9 @@ class ContinuityService:
                     visible = batch["items_by_id"].get(prior_ref)
                     if not visible or digest(visible["payload"]) != prior_read["payload_digest"]:
                         raise CASConflict("prior project work changed or is no longer visible")
-                successor = dict(prepared_by_id[successor_ref])
+                # Both containers point at the same service-owned atom. Only
+                # lineage changes here, so its prepared index remains valid.
+                successor = prepared_by_id[successor_ref]
                 successor["supersedes"] = list(
                     dict.fromkeys(
                         [
@@ -838,18 +829,6 @@ class ContinuityService:
                         ]
                     )
                 )
-                # Only supersession lineage changed. The payload, lifecycle
-                # and encoder inputs are identical. A publication race was
-                # already handled by prepare_atoms() under this writer.
-                if not self.REUSE_SUCCESSOR_INDEX:
-                    successor = self._attach_search_index(successor)
-                # prepare_atoms normalized the pinned input and assigned its
-                # canonical id. Only the service-owned lineage list changed.
-                prepared_by_id[successor_ref] = successor
-                for index, atom in enumerate(prepared):
-                    if atom["id"] == successor_ref:
-                        prepared[index] = successor
-                        break
                 superseded_atoms.append(
                     self._superseded_projection(
                         prior_atom,
@@ -871,8 +850,8 @@ class ContinuityService:
             for atom in prepared:
                 for edge in self._intrinsic_edges_for_atom(
                     atom,
-                    pending_evidence_refs=sorted(evidence_ids),
-                    pending_atom_refs=list(prepared_by_id),
+                    pending_evidence_refs=evidence_ids,
+                    pending_atom_refs=prepared_by_id,
                 ):
                     if edge["edge_id"] not in seen_edges:
                         requested_edges.append(edge)
@@ -1000,7 +979,7 @@ class ContinuityService:
                     }
                 ),
                 payload_refs=receipts,
-                evidence_refs=sorted(evidence_ids),
+                evidence_refs=evidence_refs,
                 idempotency_key=idempotency_key,
                 expected_versions={
                     f"{head['series_kind']}:{head['series_id']}": int(
@@ -1011,9 +990,9 @@ class ContinuityService:
                 },
                 authorization_context=authorization_context,
             )
-            for item in prepared_evidence:
-                self.store.insert_evidence(conn, item, event["event_id"])
-                if verify_new_evidence and conn.execute("SELECT changes()").fetchone()[0] != 1:
+            for item, encoded in evidence_rows:
+                inserted = self.store.insert_evidence(conn, item, event["event_id"], _encoded_payload=encoded)
+                if verify_new_evidence and not inserted:
                     raise ValidationError("verified evidence was not inserted")
             self.store.supersede_heads(conn, superseded_atoms)
             for atom in prepared:
@@ -1059,13 +1038,13 @@ class ContinuityService:
                     "heads": committed_heads,
                     "atom_refs": list(prepared_by_id),
                     "edge_refs": [edge["edge_id"] for edge in resolved_edges],
-                    "evidence_refs": sorted(evidence_ids),
+                    "evidence_refs": evidence_refs,
                     "receipt_refs": receipts,
                 }
                 if transaction_capture is not None:
                     summary["capture_id"] = transaction_capture["evidence_id"]
                 captured = self._capture_event(
-                    compact_receipt=self.COMPACT_NESTED_CAPTURE,
+                    compact_receipt=True,
                     source_type=receipt_source_type,
                     source_ref=idempotency_key + ":receipt",
                     actor=actor,

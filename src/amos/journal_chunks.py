@@ -177,14 +177,17 @@ def _read(conn, key, length):
     return _decode(payload, key, length), len(payload)
 
 
-def _payload(conn, key, length):
+def _payload(conn, key, length, *, missing_ok=False):
     if not 0 < length <= PART_BYTES:
         raise ValueError("invalid journal chunk length")
     row = conn.execute(
-        "SELECT payload FROM amos_journal_chunks WHERE digest=? AND length(payload)<=?",
-        (key, COMPRESSED_LIMIT),
+        "SELECT CASE WHEN length(payload)<=? THEN payload END "
+        "FROM amos_journal_chunks WHERE digest=?",
+        (COMPRESSED_LIMIT, key),
     ).fetchone()
-    if row is None:
+    if row is None and missing_ok:
+        return None
+    if row is None or row[0] is None:
         raise ValueError("missing or oversized journal chunk")
     return row[0]
 
@@ -279,11 +282,10 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             key = sha256(part).hexdigest()
             if key in pending:
                 size = len(pending[key][0])
-            elif not repair and store.conn.execute(
-                "SELECT 1 FROM amos_journal_chunks WHERE digest=?", (key,)
-            ).fetchone():
+            elif not repair and (stored := _payload(store.conn, key, len(part), missing_ok=True)) is not None:
                 # Never silently repair corruption during normal publication.
-                _, size = _read(store.conn, key, len(part))
+                _decode(stored, key, len(part))
+                size = len(stored)
             else:
                 encoded = zlib.compress(part, level=3)
                 if len(encoded) > COMPRESSED_LIMIT:

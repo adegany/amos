@@ -1,39 +1,29 @@
 """IndexService implementation for the AMOS service facade."""
 
-import threading
-import time
 import hashlib
 import json
-from pathlib import Path
+import math
+import re
 import subprocess
 import sys
-from collections import OrderedDict
+import threading
+import time
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
+from itertools import chain, combinations
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from ._service_support import (
-    Any,
     DEFAULT_MEMORY_POLICY,
-    Mapping,
-    Sequence,
     SEARCH_INDEX_REF,
     SEARCH_INDEX_SCHEMA,
     _top_symmetric_components,
-    defaultdict,
-    math,
-    normalize_atom,
-    re,
-    stable_id,
-    utc_now,
 )
-from .request_context import check_deadline, remaining_seconds
-from .schemas import canonical_json, digest
 from .errors import RequestDeadlineExceeded, ValidationError
+from .request_context import check_deadline, remaining_seconds
+from .schemas import canonical_json, digest, normalize_atom, stable_id, utc_now
 from .store import TokenDocuments
-
-
-def _isolated_components(matrix, *, count, labels):
-    result = _isolated_lsa(matrix=matrix, count=count, labels=labels)
-    return [(value, vector) for value, vector in result]
 
 
 def _isolated_lsa(*, native=False, **inputs):
@@ -957,9 +947,7 @@ class IndexService:
         inputs = dict(rows=rows, graph_version=graph_version,
                       dimensions=dimensions, max_terms=max_terms)
         if background and max_terms >= 96 and len(rows) >= 96:
-            if self.native_lsa:
-                return _isolated_lsa(native=True, **inputs)
-            return _isolated_lsa(**inputs)
+            return _isolated_lsa(native=self.native_lsa, **inputs)
         return self._compute_lsa_vectors(**inputs)
 
     @staticmethod
@@ -975,43 +963,50 @@ class IndexService:
                 "dimensions": 0,
                 "vectors": {},
             }
-        doc_terms: dict[str, set[str]] = defaultdict(set)
-        token_docs: dict[str, set[str]] = defaultdict(set)
-        for atom_id, token in rows:
-            doc_terms[atom_id].add(token)
-            token_docs[token].add(atom_id)
-        terms = sorted(token_docs, key=lambda token: (-len(token_docs[token]), token))
+        # Each term contributes once per document. Keep document and term
+        # order stable for floating-point accumulation without a reverse map
+        # of every document ID for every term.
+        if isinstance(rows, TokenDocuments):
+            documents = [sorted(set(json.loads(doc))) for doc in rows.documents]
+        else:
+            grouped: dict[str, set[str]] = defaultdict(set)
+            for atom_id, token in rows:
+                grouped[atom_id].add(token)
+            documents = [sorted(tokens) for tokens in grouped.values()]
+            del grouped
+        frequencies = Counter(chain.from_iterable(documents))
+        terms = sorted(frequencies, key=lambda token: (-frequencies[token], token))
         terms = terms[: max(0, int(max_terms))]
-        if len(terms) < 2 or len(doc_terms) < 2:
+        n_docs = len(documents)
+        if len(terms) < 2 or n_docs < 2:
             return {
                 "status": "skipped",
                 "freshness": "insufficient_data",
                 "reason": "insufficient_terms_or_documents",
                 "term_count": len(terms),
-                "document_count": len(doc_terms),
+                "document_count": n_docs,
                 "dimensions": 0,
                 "vectors": {},
             }
         term_index = {token: index for index, token in enumerate(terms)}
         n_terms = len(terms)
-        n_docs = len(doc_terms)
         idf = {
-            token: math.log((1.0 + n_docs) / (1.0 + len(token_docs[token]))) + 1.0
+            token: math.log((1.0 + n_docs) / (1.0 + frequencies[token])) + 1.0
             for token in terms
         }
         matrix = [[0.0] * n_terms for _ in range(n_terms)]
-        for tokens_in_doc in doc_terms.values():
+        for tokens_in_doc in documents:
             indexed = [
                 (term_index[token], idf[token])
-                for token in sorted(tokens_in_doc)
+                for token in tokens_in_doc
                 if token in term_index
             ]
-            for left_pos, (left, left_weight) in enumerate(indexed):
-                matrix[left][left] += left_weight * left_weight
-                for right, right_weight in indexed[left_pos + 1 :]:
-                    value = left_weight * right_weight
-                    matrix[left][right] += value
-                    matrix[right][left] += value
+            for index, weight in indexed:
+                matrix[index][index] += weight * weight
+            for (left, left_weight), (right, right_weight) in combinations(indexed, 2):
+                value = left_weight * right_weight
+                matrix[left][right] += value
+                matrix[right][left] += value
         components = _top_symmetric_components(
             matrix,
             count=min(max(0, int(dimensions)), n_terms),

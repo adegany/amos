@@ -1,45 +1,16 @@
 from __future__ import annotations
 
-import json
-import threading
 import time
-import sqlite3
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
 from amos import (
-    AccessDenied,
-    AgenticRecallAuditor,
-    Amos,
-    BackgroundMemoryPolicyWorker,
-    CASConflict,
-    CapacityGovernor,
-    DistillerMaintenanceWorker,
-    IdempotencyConflict,
-    IndexMaintainer,
-    JournalProjector,
-    MemoryPolicyWorker,
-    MemorySteward,
-    MaintenanceProposal,
-    PacketCacheInvalidator,
-    SMPWorker,
-    SemanticFacet,
-    SemanticMaintenanceProcessor,
-    SelfModelCalibrator,
     ValidationError,
-    ontology_snapshot,
-    semantic_relation_proposals_from_facets,
 )
-from amos.cli import main as cli_main
-from amos.http_api import AmosHTTPServer
-from amos.index_service import IndexService, VectorModelSnapshotCache
 from amos.errors import RequestDeadlineExceeded
+from amos.index_service import IndexService, VectorModelSnapshotCache
 from amos.request_context import check_deadline, request_context
-from amos.smp import cosine
 
 
 def test_retrieval_honors_cooperative_request_deadline(amos):
@@ -86,7 +57,7 @@ def test_read_snapshot_interrupts_one_long_sqlite_stage_at_deadline(amos):
     assert query_started is True
     assert time.monotonic() - started < 1.0
 
-from .helpers import ExampleTrainingFlightProcessor, item_refs
+from .helpers import item_refs
 
 
 def test_vector_model_snapshot_is_loaded_once_and_shared_across_service_lanes():

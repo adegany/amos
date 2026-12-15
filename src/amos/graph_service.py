@@ -1,12 +1,12 @@
 """GraphService implementation for the AMOS service facade."""
 
-from ._service_support import (
-    Any,
-    LOW_RISK_EXPLICIT_RELATIONS,
-    Mapping,
+from collections.abc import Collection
+from typing import Any, Mapping, Sequence
+
+from ._service_support import _structured_ref_list
+from .maintenance import LOW_RISK_EXPLICIT_RELATIONS
+from .schemas import (
     SCHEMA_VERSION,
-    Sequence,
-    _structured_ref_list,
     canonical_json,
     digest,
     normalize_atom,
@@ -243,8 +243,8 @@ class GraphService:
         self,
         atom: Mapping[str, Any],
         *,
-        pending_evidence_refs: Sequence[str] = (),
-        pending_atom_refs: Sequence[str] = (),
+        pending_evidence_refs: Collection[str] = (),
+        pending_atom_refs: Collection[str] = (),
     ) -> list[dict[str, Any]]:
         """Project deterministic graph edges encoded by structured atom fields."""
 
@@ -257,11 +257,7 @@ class GraphService:
         payload = payload if isinstance(payload, Mapping) else {}
         edges: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
-        reference_kinds: dict[str, set[str]] = {
-            ref: {"atom"} for ref in pending_atom_refs
-        }
-        for ref in pending_evidence_refs:
-            reference_kinds.setdefault(ref, set()).add("evidence")
+        reference_kinds: dict[str, set[str]] = {}
 
         def active_atom(ref: Any) -> dict[str, Any] | None:
             ref_id = str(ref or "")
@@ -309,7 +305,18 @@ class GraphService:
             # Legacy structured relations can still contain atom lineage in
             # evidence_refs after maintenance has repaired the projected edge.
             # Classify before projection so stewardship cannot reintroduce it.
-            missing_refs = [ref for ref in relation_evidence if ref not in reference_kinds]
+            # Most atoms cite few of the records staged in a large transaction.
+            # Classify just the references the relation actually uses.
+            missing_refs = []
+            for ref in relation_evidence:
+                if ref in reference_kinds:
+                    continue
+                if ref in pending_evidence_refs:
+                    reference_kinds[ref] = {"evidence"}
+                elif ref in pending_atom_refs:
+                    reference_kinds[ref] = {"atom"}
+                else:
+                    missing_refs.append(ref)
             if missing_refs:
                 records = self.store.reference_records(missing_refs)
                 reference_kinds.update({

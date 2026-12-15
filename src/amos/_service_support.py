@@ -2,46 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import math
-import re
-import threading
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .errors import AccessDenied, CASConflict, IdempotencyConflict, ValidationError
-from .maintenance import (
-    EvidenceWindow,
-    GENERIC_GRAPH_PROCESSOR_ID,
-    GENERIC_GRAPH_PROCESSOR_VERSION,
-    LOW_RISK_EXPLICIT_RELATIONS,
-    MaintenanceProcessor,
-    MaintenanceWindowRequest,
-    SEMANTIC_RELATION_PROCESSOR_ID,
-    SEMANTIC_RELATION_PROCESSOR_VERSION,
-    default_processor_registry,
-    coerce_window_request,
-    load_maintenance_processor,
-    proposal_is_auto_committable,
-    semantic_relation_proposals_from_facets,
-)
-from .schemas import (
-    EDGE_RELATIONS,
-    SCHEMA_VERSION,
-    canonical_json,
-    confidence_score,
-    digest,
-    normalize_atom,
-    normalize_evidence,
-    normalize_relation,
-    stable_id,
-    utc_now,
-)
-from .smp import SemanticMaintenanceProcessor, cosine
-from .store import SQLiteStore
-
+from .schemas import digest
 
 LOW_HEALTH_STATES = {"confounding", "low_utility", "merged", "orphaned", "stale"}
 CONFLICT_RELATIONS = {"rel:contradicts"}

@@ -1,20 +1,16 @@
 """ViewService implementation for the AMOS service facade."""
 
+from typing import Any, Mapping, Sequence
+
 from ._service_support import (
-    Any,
     CONFLICT_RELATIONS,
-    Mapping,
-    SCHEMA_VERSION,
-    Sequence,
-    ValidationError,
     access_visible,
-    canonical_json,
     payload_agent_id,
     payload_capability_name,
     scope_visible,
-    stable_id,
-    utc_now,
 )
+from .errors import ValidationError
+from .schemas import SCHEMA_VERSION, canonical_json, stable_id, utc_now
 
 
 class ViewService:
