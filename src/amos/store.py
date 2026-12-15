@@ -235,6 +235,7 @@ class SQLiteStore:
     backend_name = "sqlite"
     workset = None
     journal_proofs = None
+    partition_journal = False
 
     def enable_bounded_maintenance(self):
         """Opt in only on the scheduled worker connection."""
@@ -4083,12 +4084,18 @@ class SQLiteStore:
                 (version,),
             ).fetchone()
             selected = self.journal_segment_events(segment[0]) if segment else None
-            prefix = (
-                journal_chunks.extendable(self.conn, previous, selected)
-                if selected and previous and selected[0]["graph_version"]
-                == previous["through_graph_version"] + 1 else None
+            contiguous = selected and previous and selected[0]["graph_version"] == (
+                previous["through_graph_version"] + 1
             )
-        if prefix:
+        # Reconstruct by published digest, including when the damaged manifest
+        # cannot say which layout the writer used. No feature flag is needed.
+        for partitioned in (False, True) if contiguous else ():
+            with self.read_snapshot():
+                prefix = journal_chunks.extendable(
+                    self.conn, previous, selected, partitioned=partitioned
+                )
+            if not prefix:
+                continue
             delta = replay_events(
                 selected, initial_state={"known_edge_ids": prefix.known_edges},
                 migrated_edge_derivation=migrated_edge_derivation,
@@ -4096,6 +4103,8 @@ class SQLiteStore:
             archive = journal_chunks.stage(
                 self, serializable_replay_state(delta), prefix=prefix, repair=True,
             )
+            if archive.checksum == expected["state_digest"]:
+                break
         if not archive or archive.checksum != expected["state_digest"]:
             archive = journal_chunks.stage(self, restored["state"], repair=True)
         if archive.checksum != expected["state_digest"]:
@@ -4530,6 +4539,7 @@ class SQLiteStore:
             prefix = (
                 journal_chunks.extendable(
                     self.conn, prior_snapshot, selected, verified=self.journal_proofs,
+                    partitioned=self.partition_journal,
                 )
                 if incremental and chunked else None
             )
@@ -4812,7 +4822,11 @@ class SQLiteStore:
             "start_graph_version": start_version,
             "end_graph_version": end_version,
             "compacted_event_count": len(selected),
-            "snapshot_build": "isolated_fold" if fold else "extend" if prefix else "full",
+            "snapshot_build": (
+                "isolated_fold" if fold else "full" if not prefix else
+                "partition_seal" if prefix.closing is not None else
+                "partition_extend" if prefix.sealed is not None else "extend"
+            ),
             "segment_uncompressed_bytes": events_bytes,
             "segment_compressed_bytes": events_size,
             "snapshot_uncompressed_bytes": state_bytes,

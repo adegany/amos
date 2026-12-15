@@ -281,6 +281,8 @@ def run(args):
             options["continuous_maintenance"] = True
         if args.bounded_maintenance:
             options["bounded_maintenance"] = True
+        if args.partition_journal:
+            options["partition_journal"] = True
         if args.pace_model:
             options["pace_model"] = True
         if args.warm_recent:
@@ -883,6 +885,7 @@ if __name__ == "__main__":
                         help="revisions from start to explicit closure for the lifecycle workload")
     parser.add_argument("--continuous-maintenance", action="store_true")
     parser.add_argument("--bounded-maintenance", action="store_true")
+    parser.add_argument("--partition-journal", action="store_true")
     parser.add_argument("--pace-model", action="store_true")
     parser.add_argument("--warm-recent", action="store_true")
     parser.add_argument("--native-lsa", action="store_true",
@@ -923,7 +926,8 @@ if __name__ == "__main__":
         help="accelerate maintenance on the private fixture",
     )
     args = parser.parse_args()
-    if args.bounded_maintenance or args.pace_model or args.warm_recent or args.native_lsa:
+    if (args.bounded_maintenance or args.pace_model or args.warm_recent
+            or args.native_lsa or args.partition_journal):
         args.continuous_maintenance = True
     if min(args.sample_seconds, args.settle_seconds) < 0 or (
         args.stop_on_failure and not args.sample_seconds

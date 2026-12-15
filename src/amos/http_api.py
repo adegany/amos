@@ -281,6 +281,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
         checkpoint_every: int = 0,
         continuous_maintenance: bool = False,
         bounded_maintenance: bool = False,
+        partition_journal: bool = False,
         pace_model: bool = False,
         warm_recent: bool = False,
         native_lsa: bool = False,
@@ -294,7 +295,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
             if (sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython"
                     or find_spec("amos._lsa_product") is None):
                 raise ValueError("native LSA requires the experimental CPython 3.12 build")
-        if bounded_maintenance or pace_model or warm_recent or native_lsa:
+        if bounded_maintenance or pace_model or warm_recent or native_lsa or partition_journal:
             continuous_maintenance = True
         if (checkpoint_every or continuous_maintenance) and str(db_path) == ":memory:":
             raise ValueError("maintenance workers require a file-backed database")
@@ -377,7 +378,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
             self.continuous = ContinuousMaintenance(
                 new_amos, self.maintenance_leases.admission, bounded=bounded_maintenance,
                 pace_model=pace_model, warm_idle=idle if warm_recent else None,
-                native_lsa=native_lsa,
+                native_lsa=native_lsa, partition_journal=partition_journal,
             )
             self.policy_worker_amos.policy.online_publication = True
             self.continuous.start()
@@ -1805,6 +1806,7 @@ def serve(
     checkpoint_every: int = 0,
     continuous_maintenance: bool = False,
     bounded_maintenance: bool = False,
+    partition_journal: bool = False,
     pace_model: bool = False,
     warm_recent: bool = False,
     native_lsa: bool = False,
@@ -1817,6 +1819,7 @@ def serve(
         checkpoint_every=checkpoint_every,
         continuous_maintenance=continuous_maintenance,
         bounded_maintenance=bounded_maintenance,
+        partition_journal=partition_journal,
         pace_model=pace_model, warm_recent=warm_recent, native_lsa=native_lsa,
     )
     try:

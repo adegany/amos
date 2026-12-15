@@ -18,6 +18,9 @@ COMPRESSED_LIMIT = PART_BYTES + 65536
 GROUP_LIMIT = 256 * 1024 * 1024
 MANIFEST_LIMIT = 16 * 1024 * 1024
 TOTAL_LIMIT = 32 * 1024**3
+# Partition boundaries are part of the recovery layout. Keep them stable.
+PARTITION_TARGET = 1024**2
+PARTITION_STEPS = 16
 
 
 @dataclass
@@ -36,9 +39,34 @@ class Prefix:
     known_edges: list
     compressed: int
     uncompressed: int
+    sealed: int | None = None
+    closing: dict | None = None
 
 
-def extendable(conn, previous, events, *, verified=None):
+def _boundary(index):
+    """The sealed prefix stays in v2 reader order. Only the suffix may be merged."""
+    groups = [g for g in index["groups"] if g[1] != "known_edge_ids"]
+    # A pre-partitioned reader may have written ordinary v2 groups again.
+    # Adopt the complete older state as immutable without an initial fold.
+    if "sealed" not in index:
+        return len(groups), 0, False
+    sealed = index["sealed"]
+    depth = index.get("depth")
+    if (type(sealed) is not int or not 0 <= sealed <= len(groups)
+            or type(depth) is not int or not 0 <= depth <= PARTITION_STEPS):
+        raise ValueError("invalid journal partition boundary")
+    size = 0
+    for kind, name, parts in groups[sealed:]:
+        if kind != "map" or name not in {"atoms", "edges", "heads", "head_history", "tombstones"}:
+            raise ValueError("invalid journal partition section")
+        size += sum(n for _, n in parts)
+    # Never decode an oversized prior batch just to combine it with another.
+    if size > PART_BYTES:
+        return len(groups), 0, False
+    return sealed, depth, depth >= PARTITION_STEPS or size >= PARTITION_TARGET
+
+
+def extendable(conn, previous, events, *, verified=None, partitioned=False):
     """Reuse verified v2 maps only for append and head-CAS projections.
 
     Older v2 readers already merge map groups in order. An update to a
@@ -65,23 +93,38 @@ def extendable(conn, previous, events, *, verified=None):
         raise ValueError("journal manifest digest mismatch")
     index = json.loads(manifest)
     depth = index.get("depth", 0)
-    if index["events"] or depth >= 128 or len(manifest) > MANIFEST_LIMIT // 2:
+    if index["events"] or (not partitioned and depth >= 128) or len(manifest) > MANIFEST_LIMIT // 2:
         return None
+    sealed = closing = None
+    if partitioned:
+        sealed, depth, merge = _boundary(index)
+        if merge:
+            closing = {}
     # Cache proofs for at most the preceding manifest. A proof binds
     # compressed bytes to an already decoded and verified raw digest.
     # Every pass still reads and hashes every inherited chunk.
     validated = {}
     groups = []
     known = None
-    uncompressed = compressed = 0
+    uncompressed = compressed = total = 0
     for kind, name, parts in index["groups"]:
         check_deadline("journal_prefix")
-        if sum(length for _, length in parts) > GROUP_LIMIT:
+        size = sum(length for _, length in parts)
+        total += size
+        if size > GROUP_LIMIT or total > TOTAL_LIMIT:
             raise ValueError("journal decode budget exceeded")
         if name == "known_edge_ids":
             if kind != "field" or known is not None:
                 raise ValueError("invalid journal known edge ids")
             known = json.loads(b"".join(_read(conn, k, n)[0] for k, n in parts))
+            continue
+        if closing is not None and len(groups) >= sealed:
+            # Re-read every changing leaf from the pinned generation. Preserve
+            # last-write-wins order, including supersession and head history.
+            values = json.loads(b"".join(_read(conn, k, n)[0] for k, n in parts))
+            if not isinstance(values, dict):
+                raise ValueError("invalid journal partition payload")
+            closing.setdefault(name, {}).update(values)
             continue
         for key, length in parts:
             uncompressed += length
@@ -103,7 +146,7 @@ def extendable(conn, previous, events, *, verified=None):
     if verified is not None:
         verified.clear()
         verified.update(validated)
-    return Prefix(groups, depth + 1, known, compressed, uncompressed)
+    return Prefix(groups, depth + 1, known, compressed, uncompressed, sealed, closing)
 
 
 def _read(conn, key, length):
@@ -193,6 +236,13 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             _read(store.conn, key, length)
         pending.clear()
 
+    if prefix and prefix.closing is not None:
+        # Finish a bounded partition before appending the next delta. Do not
+        # combine it with an arbitrarily large foreground event.
+        from itertools import chain
+
+        encoded_groups = chain(_groups(prefix.closing, extending=True),
+                               _groups(value, extending=True))
     if encoded_groups is None:
         encoded_groups = _groups(value, extending=prefix is not None)
     for kind, name, raw in encoded_groups:
@@ -229,6 +279,11 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
     index = {"events": isinstance(value, list), "groups": groups}
     if prefix:
         index["depth"] = prefix.depth
+        if prefix.sealed is not None:
+            index["sealed"] = prefix.sealed
+            if prefix.closing is not None:
+                index["sealed"] += len(prefix.closing)
+                index["depth"] = 1
     manifest = canonical_json(index).encode()
     if len(manifest) > MANIFEST_LIMIT:
         raise ValueError("journal manifest too large")

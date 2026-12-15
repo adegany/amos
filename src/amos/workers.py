@@ -22,7 +22,7 @@ class ContinuousMaintenance:
     """
 
     def __init__(self, factory, admission, *, bounded=False, pace_model=False, warm_idle=None,
-                 native_lsa=False):
+                 native_lsa=False, partition_journal=False):
         self._admission = admission
         self._pace_model = pace_model
         self._warm_idle = warm_idle
@@ -40,8 +40,9 @@ class ContinuousMaintenance:
                     self._services[name].indexes.group_documents = True
                 if native_lsa and name == "model":
                     self._services[name].indexes.native_lsa = True
-                if bounded and name == "journal":
+                if (bounded or partition_journal) and name == "journal":
                     self._services[name].store.journal_proofs = {}
+                    self._services[name].store.partition_journal = partition_journal
                 self._stats[name] = dict(
                     runs=0, completed=0, errors=0, deferred=0,
                     stale=0, running=False, last_ms=0, max_ms=0,

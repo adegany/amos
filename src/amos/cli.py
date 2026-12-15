@@ -268,6 +268,10 @@ def _parser() -> argparse.ArgumentParser:
         help="use the experimental CPython 3.12 build only in the isolated LSA worker",
     )
     http.add_argument(
+        "--partition-journal", action="store_true",
+        help="seal bounded groups of v2 journal changes during continuous maintenance",
+    )
+    http.add_argument(
         "--bounded-maintenance", action="store_true",
         help="enable continuous maintenance with reduced background policy reads",
     )
@@ -508,6 +512,7 @@ def _serve(amos: Amos, args: argparse.Namespace) -> dict[str, Any]:
         checkpoint_every=args.checkpoint_every,
         continuous_maintenance=args.continuous_maintenance,
         bounded_maintenance=args.bounded_maintenance,
+        partition_journal=args.partition_journal,
         pace_model=args.pace_model, warm_recent=args.warm_recent, native_lsa=args.native_lsa,
         maintenance_processor_paths=args.maintenance_processor,
         governance_principals=parse_json_arg(args.governance_principals),

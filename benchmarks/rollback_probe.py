@@ -27,7 +27,7 @@ def verify(service, expected, packet):
     assert service.store.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
-def run(previous):
+def run(previous, *, partitions=False):
     from amos import Amos
 
     with tempfile.TemporaryDirectory(prefix="amos-rollback-") as directory:
@@ -36,14 +36,22 @@ def run(previous):
         restore = Path(directory) / "restore.db"
         with closing(Amos(db)) as service:
             service.store.enable_bounded_maintenance()
+            service.store.partition_journal = partitions
             service.commit_atom({"id": "review", "type": "belief", "payload": {"claim": "review"}})
             packet = service.retrieve_atom("review", run_policy=False)["packet_id"]
             expected = {"before": capture(service, "before")}
-            for n in range(4):
+            sealed = 0
+            for n in range(38 if partitions else 4):
                 capture(service, f"segment-{n}")
-                service.store.compact_journal_segment(
+                if partitions:
+                    service.commit_atom({"id": f"v{n}", "type": "belief",
+                                         "payload": {"claim": f"review {n}"}})
+                segment = service.store.compact_journal_segment(
                     min_events=1, retain_tail_events=0, incremental=True, retain_full_segments=1,
                 )
+                sealed += int(segment["snapshot_build"] == "partition_seal")
+            if partitions:
+                assert sealed >= 2
             with closing(sqlite3.connect(backup)) as target:
                 service.store.conn.backup(target)
             expected["after"] = capture(service, "after")
@@ -63,7 +71,8 @@ def run(previous):
         expected["rollback"] = json.loads(old.stdout)
         with closing(Amos(db)) as current:
             verify(current, expected, packet)
-            return {"restored": True, "old_reader_and_writer": True, "idempotent_retries": len(expected),
+            return {"restored": True, "old_reader_and_writer": True, "partition_seals": sealed,
+                    "idempotent_retries": len(expected),
                     "feedback": True, "journal": "ok", "replay": "ok", "integrity": "ok"}
 
 
@@ -78,4 +87,4 @@ if __name__ == "__main__":
             verify(prior, expected, packet)
             print(json.dumps(capture(prior, "rollback")))
     else:
-        print(json.dumps(run(Path(sys.argv[1]).resolve())))
+        print(json.dumps(run(Path(sys.argv[1]).resolve(), partitions="--partition-journal" in sys.argv)))
