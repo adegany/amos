@@ -264,6 +264,8 @@ def run(args):
         if shutil.disk_usage(tmp).free < 2**30:
             raise RuntimeError("Insufficient temporary space")
         kinds = args.mix.split(",") if args.mix else MIX
+        if args.completed_work and "save" not in kinds:
+            raise ValueError("completed tasks require the save workload")
         if set(kinds) - {*MIX, "batch", "workspace", "evidence", "advance", "save", "put", "lifecycle"}:
             raise ValueError("unknown workload class")
         evidence = seed(
@@ -350,6 +352,10 @@ def run(args):
             if not hasattr(client, "compact_project_operations"):
                 raise ValueError("requires the paired Jev operation history reader")
             client.compact_project_operations = True
+        if args.compact_project_work:
+            if not hasattr(client, "compact_project_work"):
+                raise ValueError("requires the paired Jev project directory reader")
+            client.compact_project_work = True
         if args.repeat_work_read:
             client.reuse_project_snapshot = False
         try:
@@ -926,6 +932,9 @@ if __name__ == "__main__":
     parser.add_argument("--initial-operations", type=int, default=0)
     parser.add_argument("--append-operations", action="store_true")
     parser.add_argument("--compact-project-operations", action="store_true")
+    parser.add_argument("--completed-work", type=int, default=0,
+                        help="seed completed task/run pairs and renew one active lease per save")
+    parser.add_argument("--compact-project-work", action="store_true")
     parser.add_argument(
         "--active-limit", type=int, help="private fixture active record capacity"
     )
@@ -966,6 +975,10 @@ if __name__ == "__main__":
         parser.error("incompatible project read options")
     if not 0 <= args.initial_operations <= 4096:
         parser.error("select 0 to 4096 initial operations per project")
+    if not 0 <= args.completed_work <= 1024:
+        parser.error("select 0 to 1024 completed tasks per project")
+    if args.compact_project_work and not (args.bundle_project_receipt and args.completed_work >= 64):
+        parser.error("use bundled receipts and at least 64 completed tasks for compact work")
     if args.compact_project_operations and not (
         args.bundle_project_receipt and (args.initial_operations or args.append_operations)
     ):

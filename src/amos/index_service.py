@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from itertools import chain, combinations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -23,6 +23,7 @@ from ._service_support import (
 from .errors import RequestDeadlineExceeded, ValidationError
 from .request_context import check_deadline, remaining_seconds
 from .schemas import canonical_json, digest, normalize_atom, stable_id, utc_now
+from .smp import tokens as tokenize
 from .store import TokenDocuments
 
 
@@ -193,6 +194,14 @@ def _content_token(token: str) -> bool:
     return True
 
 
+def _semantic_tokens(raw_tokens: Collection[str]) -> list[str]:
+    expanded = set(raw_tokens)
+    for token in raw_tokens:
+        if "_" in token:
+            expanded.update(token.split("_"))
+    return sorted(token for token in expanded if _content_token(token))
+
+
 class IndexService:
     native_lsa = False
     group_documents = False
@@ -288,39 +297,22 @@ class IndexService:
 
 
     def _search_text_for_value(self, value: Any) -> str:
-        if value in (None, "", [], {}):
+        if type(value) is str:
+            return value
+        if value is None:
             return ""
         if isinstance(value, Mapping):
-            return " ".join(
-                part
-                for item in value.values()
-                if (part := self._search_text_for_value(item))
-            )
-        if isinstance(value, (list, tuple, set)):
-            return " ".join(
-                part
-                for item in value
-                if (part := self._search_text_for_value(item))
-            )
-        return str(value)
-
+            value = value.values()
+        elif not isinstance(value, (list, tuple, set)):
+            return str(value)
+        return " ".join(part for item in value if (part := self._search_text_for_value(item)))
 
     def _search_index_for_atom(self, atom: Mapping[str, Any]) -> dict[str, Any]:
         self._sync_smp_vector_model()
         text = self._search_text_for_atom(atom)
         negative_text = self._negative_search_text_for_atom(atom)
 
-        def semantic_tokens(value: str) -> list[str]:
-            raw_tokens = {
-                token for token in re.findall(r"[a-z0-9_]+", value) if token
-            }
-            expanded = set(raw_tokens)
-            for token in raw_tokens:
-                expanded.update(part for part in token.split("_") if part)
-            return sorted(token for token in expanded if _content_token(token))
-
-        tokens = semantic_tokens(text)
-        negative_tokens = semantic_tokens(negative_text)
+        counts = Counter(tokenize(text))
         payload = atom.get("payload", {})
         selection = (
             payload.get("selection_contract")
@@ -330,16 +322,16 @@ class IndexService:
         selection = selection if isinstance(selection, Mapping) else {}
         return {
             "text": text,
-            "tokens": tokens,
+            "tokens": _semantic_tokens(counts),
             "negative_text": negative_text,
-            "negative_tokens": negative_tokens,
+            "negative_tokens": _semantic_tokens(set(tokenize(negative_text))),
             "negative_phrases": [
                 str(item).strip().lower()
                 for field in _SKILL_SELECTION_NEGATIVE_FIELDS
                 for item in selection.get(field, []) or []
                 if str(item).strip()
             ],
-            "vector": self.smp.encode(text),
+            "vector": self.smp.encode_counts(counts),
             "processor_id": self.smp.processor_id,
             "processor_version": self.smp.processor_version,
             "search_schema": SEARCH_INDEX_SCHEMA,
@@ -453,7 +445,9 @@ class IndexService:
         normalized["observed_at"] = normalized["observed_at"] or now
         normalized["updated_at"] = normalized["updated_at"] or now
         normalized["version"] = 1
-        return normalize_atom(self._attach_search_index(normalized), require_id=True)
+        # All caller fields were validated above. The ID and timestamps are now
+        # populated and attaching the derived index leaves the payload untouched.
+        return self._attach_search_index(normalized)
 
 
     def _sync_smp_vector_model(

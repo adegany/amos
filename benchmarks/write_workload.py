@@ -13,6 +13,46 @@ from types import SimpleNamespace
 MIX = ("exact", "frame", "packet", "capture", "scoped", "exact", "transition", "page")
 
 
+def seed_completed(records, state, count, *, active=False):
+    """Exercise real progress updates and terminal-run indexing before timing."""
+    criteria = ["Review completed"]
+    definition = records.put("definition", {"definition": {
+        "mission": {"purpose": "Review evidence"}, "deliverables": {"criteria": criteria},
+    }})
+    state["active_configuration_ref"] = records.put("configuration", {"definition_ref": definition})
+    for n in range(count):
+        work, run = f"work-{n}", f"run-{n}"
+        state["work"][work] = records.put("work", {
+            "work_id": work, "run_id": run, "generation": 1, "status": "completed",
+            "item": {"criteria": criteria}, "verification": {"satisfied": True},
+        })
+        state["runs"][run] = records.put("run", {
+            "work_id": work, "run_id": run, "state": "completed", "workflow_ref": f"flow-{n}",
+        })
+    if not active:
+        return ()
+    state["work"]["active"] = records.put("work", {
+        "work_id": "active", "run_id": "live", "generation": 1, "status": "running",
+        "item": {"criteria": criteria},
+    })
+    # Isolate the cost of changing a reference from creating the run evidence.
+    leases = [records.put("run", {
+        "work_id": "active", "run_id": "live", "state": "running",
+        "workflow_ref": "flow-live", "lease": n,
+    }) for n in range(2)]
+    state["runs"]["live"] = leases[1]
+    return leases
+
+
+def restore_directory(store, memory, project, payload):
+    """Reconstruct the saved revision using only evidence from the reopened fixture."""
+    from cogito.executive import project_directory
+
+    offline = SimpleNamespace(scope=memory.scope, agent_id=memory.agent_id,
+                              get=lambda ref: store.get_evidence(ref)["payload"])
+    return project_directory.expand(offline, project, payload)
+
+
 class ProjectWrites:
     """Exercise the Jev adapter and complete ProjectRecords saves separately."""
 
@@ -33,6 +73,8 @@ class ProjectWrites:
         self.initial_operations = getattr(args, "initial_operations", 0)
         self.append_operations = getattr(args, "append_operations", False)
         self.compact_operations = getattr(args, "compact_project_operations", False)
+        self.completed = getattr(args, "completed_work", 0)
+        self.initial_progress = {}
         if "save" in kinds:
             from cogito.executive.store import WorkflowStore
             from cogito.projects.records import ProjectRecords
@@ -70,6 +112,14 @@ class ProjectWrites:
                     "project", project, "Review evidence", "active", [],
                     project + "-1", {}, work_details=details,
                 )
+                if kind == "save" and self.completed:
+                    state, head = self.records.load(project)
+                    leases = seed_completed(self.records, state, self.completed, active=True)
+                    self.records.commit(state, head, actor=memory.agent_id, reason="seed progress")
+                    self.versions[project] = state["version"]
+                    self.initial_progress[project] = SimpleNamespace(
+                        work=state["work"], runs=state["runs"], ref=state["execution_progress_ref"], leases=leases,
+                    )
 
     def close(self):
         if self.workflow is not None:
@@ -102,6 +152,8 @@ class ProjectWrites:
             else:
                 state, head = self.records.load(project)
                 assert state["version"] == head["head_version"] == version
+                if self.completed:
+                    state["runs"]["live"] = self.initial_progress[project].leases[version % 2]
                 sources = []
                 if version % 5 == 0:
                     lesson = self.records.put("learning", {
@@ -185,12 +237,23 @@ class ProjectWrites:
                 payload.get("event_id") or payload.get("event", {}).get("event_id")
             )
         state = atom["payload"]["work_details"]["project_state"]
+        if self.completed:
+            if getattr(self.memory.client, "compact_project_work", False):
+                if not restore_directory(store, self.memory, project, atom["payload"]):
+                    return False
+            initial = self.initial_progress[project]
+            if (state["work"] != initial.work
+                    or state["runs"] != {**initial.runs, "live": initial.leases[(version - 1) % 2]}
+                    or state["execution_progress_ref"] != initial.ref
+                    or state["operational_index"]["open_run_ids"] != ["live"]):
+                return False
         lesson = state["learning"].get("review")
         if self.initial_operations or self.append_operations:
             from cogito.executive.contracts import digest
             from cogito.projects import operation_history
 
-            expected = self.initial_operations + (version - 1 if self.append_operations else 0)
+            start = 2 if self.completed else 1
+            expected = self.initial_operations + (version - start if self.append_operations else 0)
             root = state.get("operation_history")
             if bool(root) != self.compact_operations:
                 return False
@@ -221,7 +284,7 @@ class ProjectWrites:
                     }:
                         return False
                 if self.append_operations:
-                    for n in range(1, version):
+                    for n in range(start, version):
                         if history.get(digest(["review", f"update-{n}"])) != {
                             "input_digest": digest({"step": n}), "result": {"saved": n}
                         }:

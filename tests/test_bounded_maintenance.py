@@ -76,10 +76,23 @@ def test_grouped_document_index_matches_rows_after_changes(amos):
 ])
 def test_character_counts_and_vectors_are_exact(text, amos, monkeypatch):
     from amos import smp
+
+    def original(counts):
+        # Reference expansion for comparison with the aggregated encoder.
+        result = Counter()
+        for token, count in counts.items():
+            if len(token) < 3:
+                continue
+            padded = f"^{token}$"
+            for size in (3, 4):
+                for i in range(len(padded) - size + 1):
+                    result.update([padded[i:i + size]] * count)
+        return result
+
     counts = Counter(smp.tokens(text))
-    original = lambda counts: Counter(smp.character_ngrams(counts))
     assert list(smp._character_counts(counts).items()) == list(original(counts).items())
     actual = amos.smp.encode(text)
+    assert amos.indexes._search_index_for_atom({"payload": {"claim": text}})["vector"] == actual
     monkeypatch.setattr(smp, "_character_counts", original)
     assert amos.smp.encode(text) == actual
 

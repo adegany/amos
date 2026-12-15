@@ -155,11 +155,14 @@ class SemanticMaintenanceProcessor:
             if isinstance(atom_or_text_span, str)
             else atom_text(atom_or_text_span)
         )
+        return self.encode_counts(Counter(tokens(text)))
+
+    def encode_counts(self, token_counts: Mapping[str, int]) -> list[float]:
+        """Encode positive counts in first-occurrence order for reproducible sums."""
         vector = [0.0] * self.dimensions
-        token_counts = Counter(tokens(text))
         for token, count in token_counts.items():
             slot = int(digest(token), 16) % self.dimensions
-            tf = 1.0 + math.log(count)
+            tf = 1.0 if count == 1 else 1.0 + math.log(count)
             weight = tf * self._idf_by_token.get(token, 1.0)
             vector[slot] += weight
             latent = self._latent_by_token.get(token)
@@ -168,7 +171,8 @@ class SemanticMaintenanceProcessor:
                     vector[index] += self.latent_weight * weight * value
         for ngram, count in _character_counts(token_counts).items():
             slot = _ngram_hash(ngram) % self.dimensions
-            vector[slot] += self.char_ngram_weight * (1.0 + math.log(count))
+            tf = 1.0 if count == 1 else 1.0 + math.log(count)
+            vector[slot] += self.char_ngram_weight * tf
         norm = math.sqrt(sum(value * value for value in vector))
         if norm == 0:
             return vector
@@ -508,24 +512,6 @@ def _character_counts(token_counts: Mapping[str, int]) -> dict[str, int]:
                 key = padded[index:index + size]
                 counts[key] = counts.get(key, 0) + repeat
     return counts
-
-
-def character_ngrams(token_counts: Mapping[str, int]) -> list[str]:
-    ngrams: list[str] = []
-    for token, count in token_counts.items():
-        if len(token) < 3:
-            continue
-        padded = f"^{token}$"
-        repeat = max(1, int(count or 1))
-        for size in (3, 4):
-            if len(padded) < size:
-                continue
-            ngrams.extend(
-                padded[index : index + size]
-                for index in range(0, len(padded) - size + 1)
-                for _ in range(repeat)
-            )
-    return ngrams
 
 
 def cosine(vector_a: Sequence[float], vector_b: Sequence[float]) -> float:

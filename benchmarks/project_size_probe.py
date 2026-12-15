@@ -21,11 +21,11 @@ from cogito.executive.memory import AmosMemory
 if __package__:
     from .project_load import seed
     from .write_probe import stats
-    from .write_workload import ProjectWrites, WriteTrace
+    from .write_workload import ProjectWrites, WriteTrace, restore_directory, seed_completed
 else:
     from project_load import seed
     from write_probe import stats
-    from write_workload import ProjectWrites, WriteTrace
+    from write_workload import ProjectWrites, WriteTrace, restore_directory, seed_completed
 
 
 def index_probe(service, scope):
@@ -67,25 +67,8 @@ def index_probe(service, scope):
     }
 
 
-def seed_completed(records, state, count):
-    """Exercise real progress updates and terminal-run indexing before timing."""
-    criteria = ["Review completed"]
-    definition = records.put("definition", {"definition": {
-        "mission": {"purpose": "Review evidence"}, "deliverables": {"criteria": criteria},
-    }})
-    state["active_configuration_ref"] = records.put("configuration", {"definition_ref": definition})
-    for n in range(count):
-        work, run = f"work-{n}", f"run-{n}"
-        state["work"][work] = records.put("work", {
-            "work_id": work, "run_id": run, "generation": 1, "status": "completed",
-            "item": {"criteria": criteria}, "verification": {"satisfied": True},
-        })
-        state["runs"][run] = records.put("run", {
-            "work_id": work, "run_id": run, "state": "completed", "workflow_ref": f"flow-{n}",
-        })
-
-
-def trial(operations, samples, *, inspect_index=False, compact=False, append=False, completed=None):
+def trial(operations, samples, *, inspect_index=False, compact=False, append=False, completed=None,
+          compact_work=False, renew_lease=False):
     if not __debug__:
         raise ValueError("verification requires assertions")
     with TemporaryDirectory(prefix="amos-project-size-") as tmp:
@@ -119,7 +102,7 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                     records = writes.records
                     state, head = records.load("save-0")
                     if completed is not None:
-                        seed_completed(records, state, completed)
+                        leases = seed_completed(records, state, completed, active=renew_lease)
                     state["operations"] = {}
                     for n in range(operations):
                         records.remember(state, str(n), "review", {"step": n},
@@ -130,11 +113,20 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                     records.commit(state, head, actor="load-test", reason="legacy")
                     progress = state.get("execution_progress_ref")
                     client.compact_project_operations = compact
+                    if compact_work:
+                        from cogito.executive import project_directory
+                        client.compact_project_work = True
                     setup_start = time.monotonic()
                     state, head = records.load("save-0")
                     records.commit(state, head, actor="load-test", reason="setup")
                     setup_ms = (time.monotonic() - setup_start) * 1000
                     assert not (compact and operations) or "operation_history" in state
+                    packed = compact_work and len(state["work"]) + len(state["runs"]) >= project_directory.MIN_ENTRIES
+                    cold = AmosMemory(client, namespace="load-test", agent_id="load-test")
+                    start = time.monotonic()
+                    reopened = cold.work("project", "save-0")
+                    cold_ms = (time.monotonic() - start) * 1000
+                    assert reopened["work_details"]["project_state"] == state
                     loads, saves, totals = [], [], []
                     with closing(WriteTrace(server, client, path)) as trace:
                         for n in range(-4, samples):
@@ -150,6 +142,9 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                             with client.write_operation(trace_id=key):
                                 state, head = records.load("save-0")
                                 loaded = time.monotonic()
+                                if renew_lease:
+                                    assert state["runs"]["live"] == leases[(n - 1) % 2]
+                                    state["runs"]["live"] = leases[n % 2]
                                 if append:
                                     key_id = f"append-{n}"
                                     assert records.operation(state, key_id, "review", {"step": n}) is None
@@ -179,24 +174,37 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
                     assert digest(content) == history
                     if completed is not None:
                         assert progress == result["execution_progress_ref"]
-                        assert not result["operational_index"]["open_run_ids"]
+                        assert result["operational_index"]["open_run_ids"] == (["live"] if renew_lease else [])
                         snapshot = records.get(progress)
-                        assert len(snapshot["tasks"]) == len(result["runs"]) == len(result["work"]) == completed
+                        total = completed + int(renew_lease)
+                        assert len(snapshot["tasks"]) == len(result["runs"]) == len(result["work"]) == total
                         assert all(t["satisfied"] and t["work_ref"] == result["work"][k]
                                    and t["run_ref"] == result["runs"][t["run_id"]]
-                                   for k, t in snapshot["tasks"].items())
-                    state_bytes = len(encoded(result).encode())
+                                   for k, t in snapshot["tasks"].items() if k != "active")
+                        if renew_lease:
+                            assert not snapshot["tasks"]["active"]["satisfied"]
+                            assert result["runs"]["live"] == leases[(samples - 1) % 2]
             finally:
                 client.close()
                 server.shutdown()
                 thread.join()
         with closing(amos.Amos(path)) as service:
             store = service.store
+            head = store.get_memory_head(scope=memory.scope, series_kind="project_work", series_id="save-0")
+            payload = store.get_atom(head["head_ref"])["payload"]
+            state_bytes = len(encoded(payload["work_details"]["project_state"]).encode())
+            if packed:
+                assert restore_directory(store, memory, "save-0", payload)
+            assert payload["work_details"]["project_state"] == result
             events, payload_bytes = store.conn.execute(
                 "SELECT count(*), sum(length(CAST(payload AS BLOB))) FROM amos_event_journal "
                 "WHERE graph_version>?", (revision,)
             ).fetchone()
             assert events == 3 * samples
+            directories = store.conn.execute(
+                "SELECT count(*) FROM amos_evidence WHERE source_type='cogito.jev.project_directory'"
+            ).fetchone()[0]
+            assert directories == int(packed)
             pages = store.conn.execute(
                 "SELECT count(*) FROM amos_evidence e JOIN amos_event_journal j ON j.event_id=e.event_id "
                 "WHERE j.graph_version>? AND e.source_type='cogito.jev.project_operations'", (revision,)
@@ -210,6 +218,9 @@ def trial(operations, samples, *, inspect_index=False, compact=False, append=Fal
             return {
                 "operations": operations, "samples": samples, "canonical_state_bytes": state_bytes,
                 "setup_ms": round(setup_ms, 3), "compact": compact, "append": append,
+                "compact_work": compact_work, "directory_pages_total": directories,
+                "renew_lease": renew_lease,
+                "cold_load_ms": round(cold_ms, 3),
                 **({"completed_work": completed} if completed is not None else {}),
                 "pages_written": pages,
                 "request_bytes_per_save": round(measured_wire[0] / samples),
@@ -229,13 +240,19 @@ if __name__ == "__main__":
     parser.add_argument("--index-probe", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--append", action="store_true")
+    parser.add_argument("--compact-project-work", action="store_true")
+    parser.add_argument("--renew-lease", action="store_true",
+                        help="alternate two saved run leases, leaving progress unchanged")
     parser.add_argument("--vary-completed-work", action="store_true",
                         help="hold 1024 operations constant and vary completed task/run pairs")
     args = parser.parse_args()
+    if (args.compact_project_work or args.renew_lease) and not args.vary_completed_work:
+        parser.error("work and lease probes require --vary-completed-work")
     if not 1 <= args.samples <= 256:
         parser.error("select 1 to 256 samples")
     sizes = [0, 32, 256, 1024]
     print(json.dumps([trial(1024 if args.vary_completed_work else n, args.samples,
                             inspect_index=args.index_probe, compact=args.compact,
-                            append=args.append, completed=n if args.vary_completed_work else None)
+                            append=args.append, compact_work=args.compact_project_work, renew_lease=args.renew_lease,
+                            completed=n if args.vary_completed_work else None)
                       for n in (sizes[::-1] if args.reverse else sizes)]))
