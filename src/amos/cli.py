@@ -280,6 +280,10 @@ def _parser() -> argparse.ArgumentParser:
         help="run independent model, journal and receipt workers (default off)",
     )
     http.add_argument(
+        "--checkpoint-changes", type=int, default=0,
+        help="try a passive checkpoint after N changed rows (default off)",
+    )
+    http.add_argument(
         "--checkpoint-every", type=int, default=0,
         help="try an early passive WAL checkpoint every N writer admissions (default off)",
     )
@@ -510,6 +514,7 @@ def _serve(amos: Amos, args: argparse.Namespace) -> dict[str, Any]:
         args.port,
         db_path,
         checkpoint_every=args.checkpoint_every,
+        checkpoint_changes=args.checkpoint_changes,
         continuous_maintenance=args.continuous_maintenance,
         bounded_maintenance=args.bounded_maintenance,
         partition_journal=args.partition_journal,

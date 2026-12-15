@@ -13,7 +13,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import journal_chunks, journal_fold
 from .errors import RequestDeadlineExceeded
@@ -236,6 +236,7 @@ class SQLiteStore:
     workset = None
     journal_proofs = None
     partition_journal = False
+    checkpoint_notify: Callable[[int], None] | None = None
 
     def enable_bounded_maintenance(self):
         """Opt in only on the scheduled worker connection."""
@@ -346,6 +347,8 @@ class SQLiteStore:
             lane or getattr(self._local, "write_lane", "foreground")
         )
         with self._request_connection():
+            notify = self.checkpoint_notify
+            before = self.conn.total_changes if notify else 0
             trace_stage("writer_queue")
             with self._runtime.writer.acquire(selected_lane):
                 trace_stage("writer_acquired")
@@ -377,6 +380,14 @@ class SQLiteStore:
                     raise
                 finally:
                     self._local.write_depth = 0
+            if notify:
+                # A checkpoint hint must never turn a committed write into an error.
+                try:
+                    changed = self.conn.total_changes - before
+                    if changed:
+                        notify(changed)
+                except Exception:
+                    self.checkpoint_notify = None
 
     @contextmanager
     def _request_connection(self) -> Iterator[None]:

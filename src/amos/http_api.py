@@ -279,6 +279,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
         maintenance_processor_paths: list[str] | None = None,
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
         checkpoint_every: int = 0,
+        checkpoint_changes: int = 0,
         continuous_maintenance: bool = False,
         bounded_maintenance: bool = False,
         partition_journal: bool = False,
@@ -288,6 +289,10 @@ class AmosHTTPServer(ThreadingHTTPServer):
     ):
         if type(checkpoint_every) is not int or checkpoint_every < 0:
             raise ValueError("checkpoint_every must be a nonnegative integer")
+        if type(checkpoint_changes) is not int or checkpoint_changes < 0:
+            raise ValueError("checkpoint_changes must be a nonnegative integer")
+        if checkpoint_changes and checkpoint_every:
+            raise ValueError("select only one checkpoint trigger")
         if native_lsa:
             from importlib.util import find_spec
             import sys
@@ -297,7 +302,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
                 raise ValueError("native LSA requires the experimental CPython 3.12 build")
         if bounded_maintenance or pace_model or warm_recent or native_lsa or partition_journal:
             continuous_maintenance = True
-        if (checkpoint_every or continuous_maintenance) and str(db_path) == ":memory:":
+        if (checkpoint_every or checkpoint_changes or continuous_maintenance) and str(db_path) == ":memory:":
             raise ValueError("maintenance workers require a file-backed database")
         self.db_path = db_path
         self._connections = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
@@ -309,12 +314,21 @@ class AmosHTTPServer(ThreadingHTTPServer):
         }
         self.vector_model_snapshots = VectorModelSnapshotCache()
 
+        self.checkpoints = None
+
+        def notify(changed):
+            if self.checkpoints is not None:
+                self.checkpoints.notify(changed)
+
         def new_amos() -> Amos:
-            return Amos(
+            service = Amos(
                 db_path,
                 maintenance_processor_paths=self.maintenance_processor_paths,
                 vector_model_snapshots=self.vector_model_snapshots,
             )
+            if checkpoint_changes:
+                service.store.checkpoint_notify = notify
+            return service
 
         self.amos = new_amos()
         self.request_services = [
@@ -363,7 +377,6 @@ class AmosHTTPServer(ThreadingHTTPServer):
         self.service_lock = threading.RLock()
         self.closing = False
         self.continuous = None
-        self.checkpoints = None
         handler = make_handler()
         handler.disable_nagle_algorithm = self.TCP_NODELAY
         super().__init__(server_address, handler)
@@ -383,8 +396,10 @@ class AmosHTTPServer(ThreadingHTTPServer):
             self.policy_worker_amos.policy.online_publication = True
             self.continuous.start()
         self.memory_policy_worker.start()
-        if checkpoint_every:
-            self.checkpoints = PassiveCheckpointWorker(self.amos.store, checkpoint_every)
+        if checkpoint_every or checkpoint_changes:
+            self.checkpoints = PassiveCheckpointWorker(
+                self.amos.store, checkpoint_every, changes=checkpoint_changes,
+            )
             self.checkpoints.start()
 
     def process_request(self, request, client_address):
@@ -1804,6 +1819,7 @@ def serve(
     maintenance_processor_paths: list[str] | None = None,
     governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
     checkpoint_every: int = 0,
+    checkpoint_changes: int = 0,
     continuous_maintenance: bool = False,
     bounded_maintenance: bool = False,
     partition_journal: bool = False,
@@ -1817,6 +1833,7 @@ def serve(
         maintenance_processor_paths=maintenance_processor_paths,
         governance_principals=governance_principals,
         checkpoint_every=checkpoint_every,
+        checkpoint_changes=checkpoint_changes,
         continuous_maintenance=continuous_maintenance,
         bounded_maintenance=bounded_maintenance,
         partition_journal=partition_journal,

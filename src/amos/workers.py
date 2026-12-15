@@ -202,9 +202,12 @@ class PassiveCheckpointWorker:
     loop. A failure stops this optimization and leaves normal WAL handling.
     """
 
-    def __init__(self, store, interval: int):
+    def __init__(self, store, interval: int, *, changes: int = 0):
         self.store = store
         self.interval = interval
+        self.changes = changes
+        self._changed = 0
+        self._wake = threading.Event()
         self._done = threading.Event()
         self._lock = threading.Lock()
         self._counts = {"attempts": 0, "incomplete": 0, "errors": 0}
@@ -217,11 +220,19 @@ class PassiveCheckpointWorker:
 
     def stop(self):
         self._done.set()
+        self._wake.set()
         self._thread.join()
+
+    def notify(self, changed: int):
+        with self._lock:
+            self._changed += changed
+            if self._changed >= self.changes:
+                self._wake.set()
 
     def status(self):
         with self._lock:
-            return {**self._counts, "interval": self.interval, "running": self._thread.is_alive()}
+            return {**self._counts, "interval": self.interval, "changes": self.changes,
+                    "running": self._thread.is_alive()}
 
     def _run(self):
         previous = 0
@@ -231,17 +242,29 @@ class PassiveCheckpointWorker:
             with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as conn:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 while not self._done.wait(delay):
-                    timing = self.store.writer_status()["lane_timing"]
-                    count = sum(stats["count"] for stats in timing.values())
-                    if count - previous < self.interval:
-                        delay = min(delay * 2, 0.25)
-                        continue
-                    delay = 0.01
-                    previous = count
+                    if self.changes:
+                        self._wake.wait()
+                        if self._done.is_set():
+                            return
+                        with self._lock:
+                            self._wake.clear()
+                            self._changed = 0
+                    else:
+                        timing = self.store.writer_status()["lane_timing"]
+                        count = sum(stats["count"] for stats in timing.values())
+                        if count - previous < self.interval:
+                            delay = min(delay * 2, 0.25)
+                            continue
+                        delay = 0.01
+                        previous = count
+                    started = time.monotonic()
                     busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                     with self._lock:
                         self._counts["attempts"] += 1
                         self._counts["incomplete"] += int(bool(busy) or frames != copied)
+                        self._counts["max_frames"] = max(self._counts.get("max_frames", 0), frames)
+                        self._counts["max_ms"] = max(self._counts.get("max_ms", 0),
+                                                     (time.monotonic() - started) * 1000)
         except sqlite3.Error:
             with self._lock:
                 self._counts["errors"] += 1

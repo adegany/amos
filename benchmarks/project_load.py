@@ -277,6 +277,8 @@ def run(args):
             args.hot_limit,
         )
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
+        if args.checkpoint_changes:
+            options["checkpoint_changes"] = args.checkpoint_changes
         if args.continuous_maintenance:
             options["continuous_maintenance"] = True
         if args.bounded_maintenance:
@@ -826,7 +828,7 @@ def run(args):
                 "wire": wire,
                 "commit_checks": len(commits) + len(checks),
                 "write_trace": trace.summary() if trace else None,
-                "precheckpoints": server.checkpoints.status() if args.checkpoint_every else {},
+                "precheckpoints": server.checkpoints.status() if getattr(server, "checkpoints", None) else {},
                 "invalid_commits": invalid,
                 "writer_lanes": writer.get("lane_timing"),
                 "peak_writer_waiters": peak_wait,
@@ -905,6 +907,7 @@ if __name__ == "__main__":
     parser.add_argument("--stop-on-failure", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=0,
                         help="experiment with PASSIVE checkpoints every N writer admissions")
+    parser.add_argument("--checkpoint-changes", type=int, default=0)
     parser.add_argument("--unpooled-writes", action="store_true")
     parser.add_argument("--full-captures", action="store_true")
     parser.add_argument("--repeat-work-read", action="store_true")
@@ -954,6 +957,7 @@ if __name__ == "__main__":
         or min(args.atoms, args.calls, args.rate, args.clients) <= 0
         or args.words < 0 or not 0 <= args.value_bytes <= 16 * 1024**2
         or args.checkpoint_every < 0
+        or args.checkpoint_changes < 0 or (args.checkpoint_every and args.checkpoint_changes)
     ):
         parser.error("invalid workload size")
     print(json.dumps(run(args), sort_keys=True))

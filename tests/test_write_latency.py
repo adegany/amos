@@ -342,11 +342,39 @@ with request_context(deadline_epoch_seconds=None, request_id="fault", trace=stop
         assert restored.verify_journal_chain()["status"] == "ok"
 
 
-def test_checkpoint_worker_respects_pinned_reader_and_stops(tmp_path):
+def test_checkpoint_hints_count_only_successful_outer_transactions(amos):
+    store = amos.store
+    hints = []
+    store.checkpoint_notify = hints.append
+    with pytest.raises(RuntimeError):
+        with store.transaction():
+            capture(amos)
+            raise RuntimeError("rollback")
+    assert not hints
+    start = store.conn.total_changes
+    with store.transaction():
+        capture(amos)
+        capture(amos, idempotency_key="other")
+        assert not hints
+    assert hints == [store.conn.total_changes - start]
+    capture(amos)
+    assert len(hints) == 1
+
+    def unavailable(count):
+        raise RuntimeError("checkpoint unavailable")
+
+    store.checkpoint_notify = unavailable
+    last = capture(amos, idempotency_key="last")
+    assert store.checkpoint_notify is None and capture(amos, idempotency_key="last") == last
+    assert store.graph_version() == 3
+
+
+@pytest.mark.parametrize("options", [{"checkpoint_every": 2}, {"checkpoint_changes": 2}])
+def test_checkpoint_worker_respects_pinned_reader_and_stops(tmp_path, options):
     from amos.http_api import AmosHTTPServer
 
     path = tmp_path / "checkpoint.db"
-    with AmosHTTPServer(("127.0.0.1", 0), str(path), checkpoint_every=2) as server:
+    with AmosHTTPServer(("127.0.0.1", 0), str(path), **options) as server:
         worker = server.checkpoints
         store = server.amos.store
         assert store.conn.execute("PRAGMA synchronous").fetchone()[0] == 1
