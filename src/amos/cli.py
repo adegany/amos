@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 from .errors import AmosError
@@ -19,16 +22,26 @@ def main(argv: list[str] | None = None) -> int:
     if not hasattr(args, "func"):
         parser.print_help()
         return 2
-    amos = Amos(args.db, maintenance_processor_paths=args.maintenance_processor)
     try:
-        result = args.func(amos, args)
-    except AmosError as exc:
+        if args.command == "upgrade-journal":
+            # Opening Amos initializes an empty store. Reject a wrong path first.
+            uri = Path(args.db).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute("SELECT snapshot_id FROM amos_journal_snapshots LIMIT 0")
+        with closing(Amos(args.db, maintenance_processor_paths=args.maintenance_processor)) as amos:
+            result = args.func(amos, args)
+    except (AmosError, sqlite3.Error, ValueError) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, indent=2), file=sys.stderr)
         return 1
-    finally:
-        amos.close()
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
+
+
+def _upgrade_journal(amos, _args):
+    from .journal_chunks import upgrade
+
+    amos.store.conn.execute("PRAGMA synchronous=FULL")
+    return upgrade(amos.store)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -236,13 +249,11 @@ def _parser() -> argparse.ArgumentParser:
     smp.add_argument("--target-ref", action="append", default=[])
     smp.set_defaults(func=_smp_analysis)
 
+    upgrade = sub.add_parser("upgrade-journal", help="convert retained journal payloads to v2 offline")
+    upgrade.set_defaults(func=_upgrade_journal)
+
     verify = sub.add_parser("verify", help="verify journal chain and replay projection")
-    verify.set_defaults(
-        func=lambda amos, _args: {
-            "journal": amos.verify_journal_chain(),
-            "replay": amos.verify_replay(),
-        }
-    )
+    verify.set_defaults(func=lambda amos, _args: amos.verify_integrity())
 
     health = sub.add_parser("health", help="show memory and capacity health")
     health.set_defaults(

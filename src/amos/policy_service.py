@@ -994,7 +994,6 @@ class PolicyService:
             int(journal_compaction.get("max_events_per_segment", 512) or 512),
         )
         cleanup["journal_compaction"] = {
-            "chunked": bool(journal_compaction.get("chunked", True)),
             "max_segment_bytes": max(1, int(journal_compaction.get("max_segment_bytes", 64 * 1024**2))),
             "enabled": bool(journal_compaction.get("enabled", True)),
             "max_events_per_segment": max_events_per_segment,
@@ -1025,8 +1024,8 @@ class PolicyService:
                 int(journal_compaction.get("retain_tail_events", 128) or 0),
             ),
             "retain_snapshots": max(
-                1,
-                int(journal_compaction.get("retain_snapshots", 1) or 1),
+                2,
+                int(journal_compaction.get("retain_snapshots", 2) or 2),
             ),
             "retain_full_segments": max(
                 0,
@@ -2649,12 +2648,12 @@ class PolicyService:
             "status": "skipped",
             "reason": "journal_compaction_disabled",
         }
-        if independent_cleanup and journal_policy.get("chunked", True):
+        if independent_cleanup:
             journal_compaction["reason"] = "scheduled_separately"
         elif journal_policy.get("enabled", True):
             try:
                 journal_compaction = self.store.compact_journal_segment(
-                    chunked=journal_policy.get("chunked", True),
+                    incremental=True,
                     max_segment_bytes=journal_policy.get("max_segment_bytes", 64 * 1024**2),
                     max_events=int(
                         journal_policy.get("max_events_per_segment", 512) or 512
@@ -2671,8 +2670,7 @@ class PolicyService:
                     retain_tail_events=int(
                         journal_policy.get("retain_tail_events", 128) or 0
                     ),
-                    retain_snapshots=max(2 if journal_policy.get("chunked", True) else 1,
-                                         int(journal_policy.get("retain_snapshots", 1) or 1)),
+                    retain_snapshots=journal_policy["retain_snapshots"],
                     retain_full_segments=int(
                         journal_policy.get("retain_full_segments", 2) or 0
                     ),

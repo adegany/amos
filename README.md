@@ -587,11 +587,26 @@ view HTTP reads queue due policy work onto the isolated background maintenance
 lane instead of executing it inline. A production database adapter remains the
 scale-out path for multiple API processes or sustained write-heavy workloads.
 
-### Verify journal replay
+### Upgrade and verify the journal
+
+New compactions always write `amos-chunks-v2`. AMOS can read older
+`zlib-json-v1` payloads during an upgrade. Older v1-only binaries cannot
+open the converted journal.
+
+Stop all writers and use the new AMOS checkout for the following commands.
+Allow space for the new chunks and the SQLite WAL. The offline upgrade
+loads one retained payload at a time and checks its decoded contents before
+committing all replacements together. It preserves IDs, compact receipts,
+pruned segment records and the live tail. Running it again skips v2 payloads.
 
 ```bash
+PYTHONPATH=src python -m amos.cli --db /tmp/amos.sqlite3 upgrade-journal
 PYTHONPATH=src python -m amos.cli --db /tmp/amos.sqlite3 verify
 ```
+
+Check that both `journal.status` and `replay.status` are `ok` at the same
+graph version. Automatic maintenance retains at least two snapshots once
+available and the intervening segment for recovery.
 
 ### Configure the automatic memory policy
 

@@ -38,6 +38,9 @@ class Archive:
     keys: set[str]
     sealed_keys: set[str] | None = None
 
+    def columns(self):
+        return CODEC, self.manifest, self.checksum, self.uncompressed, self.compressed
+
 
 @dataclass
 class Prefix:
@@ -402,6 +405,43 @@ def pin(conn, owner, archive, *, previous=None):
         "INSERT INTO amos_journal_pins VALUES(?,?)",
         ((owner, key) for key in keys),
     )
+
+
+def upgrade(store):
+    """Convert retained v1 payloads offline. IDs and pruned history stay intact."""
+    converted = {"segments": 0, "snapshots": 0}
+    # stage() joins this transaction, including its intermediate chunk writes.
+    # No pins or manifests survive a failed conversion.
+    with store.transaction(lane="maintenance") as conn:
+        for kind, field, where in (
+            ("segment", "events", " AND payload_retained=1"),
+            ("snapshot", "state", ""),
+        ):
+            table = f"amos_journal_{kind}s"
+            owners = conn.execute(
+                f"SELECT {kind}_id FROM {table} WHERE codec<>?{where}", (CODEC,)
+            ).fetchall()
+            for (owner,) in owners:
+                blob, codec, checksum = conn.execute(
+                    f"SELECT {field}_blob, codec, {field}_digest FROM {table} WHERE {kind}_id=?",
+                    (owner,),
+                ).fetchone()
+                value = store._decode_journal_blob(blob, codec=codec, expected_digest=checksum)
+                del blob
+                if not isinstance(value, list if kind == "segment" else dict):
+                    raise ValueError(f"invalid journal {kind}")
+                archive = stage(store, value)
+                if read(conn, archive.manifest, archive.checksum) != value:
+                    raise ValueError(f"journal conversion mismatch for {owner}")
+                del value
+                pin(conn, owner, archive)
+                conn.execute(
+                    f"UPDATE {table} SET codec=?, {field}_blob=?, {field}_digest=?, "
+                    f"uncompressed_bytes=?, compressed_bytes=? WHERE {kind}_id=?",
+                    (*archive.columns(), owner),
+                )
+                converted[kind + "s"] += 1
+        return {"codec": CODEC, "graph_version": store.graph_version(), **converted}
 
 
 def collect(store, limit=32):

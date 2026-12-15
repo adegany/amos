@@ -12,6 +12,7 @@ import zlib
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -3302,8 +3303,6 @@ class SQLiteStore:
 
     @staticmethod
     def _cache_wire_packet(conn, packet_id, graph_version, request_json, response_json):
-        import hashlib
-
         conn.execute(
             """
             INSERT INTO amos_packet_cache(
@@ -3320,7 +3319,7 @@ class SQLiteStore:
             """,
             (
                 packet_id,
-                hashlib.sha256(request_json.encode()).hexdigest(),
+                digest_json(request_json),
                 graph_version,
                 request_json,
                 response_json,
@@ -3829,11 +3828,6 @@ class SQLiteStore:
             "auto_vacuum_mode": int(auto_vacuum),
         }
 
-    @staticmethod
-    def _encode_journal_blob(value: Any) -> tuple[bytes, int, str]:
-        raw = canonical_json(value).encode("utf-8")
-        return zlib.compress(raw, level=6), len(raw), digest(value)
-
     def _decode_journal_blob(
         self,
         blob: bytes,
@@ -3849,14 +3843,17 @@ class SQLiteStore:
         if len(blob) > 1_000_000_000:
             raise ValueError("legacy journal exceeds compressed byte limit")
         decoder = zlib.decompressobj()
-        raw = decoder.decompress(bytes(blob), 4 * 1024**3 + 1)
+        try:
+            raw = decoder.decompress(blob, 4 * 1024**3 + 1)
+        except zlib.error as exc:
+            raise ValueError("invalid compressed legacy journal") from exc
         if len(raw) > 4 * 1024**3 or not decoder.eof or decoder.unused_data:
             raise ValueError("invalid or oversized legacy journal")
-        value = json.loads(raw)
-        del raw
-        if digest(value) != str(expected_digest):
+        # The v1 writer stored canonical JSON. Verify the bytes once, before
+        # parsing, without re-encoding a multi-gigabyte snapshot.
+        if sha256(raw).hexdigest() != expected_digest:
             raise ValueError("journal archive digest mismatch")
-        return value
+        return json.loads(raw)
 
     @staticmethod
     def _validate_exact_journal_events(
@@ -4472,7 +4469,6 @@ class SQLiteStore:
         retain_tail_events: int = 128,
         retain_snapshots: int = 2,
         retain_full_segments: int = 2,
-        chunked: bool = True,
         max_segment_bytes: int = 64 * 1024 * 1024,
         can_publish=None,
         incremental: bool = False,
@@ -4564,7 +4560,7 @@ class SQLiteStore:
                 self.cooperative_maintenance_yield(max_seconds=0.001)
 
             prefix = None
-            if incremental and chunked:
+            if incremental:
                 try:
                     prefix = journal_chunks.extendable(
                         self.conn, prior_snapshot, selected, verified=self.journal_proofs,
@@ -4574,7 +4570,7 @@ class SQLiteStore:
                 except journal_chunks.VerificationDeferred:
                     return {"status": "deferred", "reason": "admission_changed"}
             fold = None
-            if (prefix is None and self.journal_proofs is not None and chunked
+            if (prefix is None and self.journal_proofs is not None
                     and prior_snapshot and byte_count <= 16 * 1024**2):
                 fold = journal_fold.prepare(self.conn, prior_snapshot, selected)
             if fold is not None:
@@ -4608,43 +4604,19 @@ class SQLiteStore:
                 migrated_edge_derivation=migrated_edge_derivation,
             )
             snapshot_state = serializable_replay_state(replayed)
-        if chunked:
-            codec = journal_chunks.CODEC
-            events_archive = journal_chunks.stage(self, selected)
-            if fold is not None:
-                state_archive = journal_chunks.stage(
-                    self, {}, encoded_groups=journal_fold.groups(fold)
-                )
-            else:
-                state_archive = journal_chunks.stage(self, snapshot_state, prefix=prefix)
-            events_blob, state_blob = events_archive.manifest, state_archive.manifest
-            events_bytes, state_bytes = (
-                events_archive.uncompressed,
-                state_archive.uncompressed,
-            )
-            events_digest, state_digest = (
-                events_archive.checksum,
-                state_archive.checksum,
-            )
-            events_size, state_size = (
-                events_archive.compressed,
-                state_archive.compressed,
+        events_archive = journal_chunks.stage(self, selected)
+        if fold is not None:
+            state_archive = journal_chunks.stage(
+                self, {}, encoded_groups=journal_fold.groups(fold)
             )
         else:
-            codec = "zlib-json-v1"
-            events_blob, events_bytes, events_digest = self._encode_journal_blob(
-                selected
-            )
-            state_blob, state_bytes, state_digest = self._encode_journal_blob(
-                snapshot_state
-            )
-            events_size, state_size = len(events_blob), len(state_blob)
+            state_archive = journal_chunks.stage(self, snapshot_state, prefix=prefix)
         start_version = int(selected[0]["graph_version"])
         end_version = int(selected[-1]["graph_version"])
         segment_id = (
-            f"jseg_{start_version}_{end_version}_{events_digest[:12]}"
+            f"jseg_{start_version}_{end_version}_{events_archive.checksum[:12]}"
         )
-        snapshot_id = f"jsnap_{end_version}_{state_digest[:12]}"
+        snapshot_id = f"jsnap_{end_version}_{state_archive.checksum[:12]}"
         created_at = utc_now()
         if not retain_full_segments:
             retained_segment_events[segment_id] = selected
@@ -4703,12 +4675,11 @@ class SQLiteStore:
                     "start_graph_version": start_version,
                     "end_graph_version": end_version,
                 }
-            if chunked:
-                journal_chunks.pin(conn, segment_id, events_archive)
-                journal_chunks.pin(
-                    conn, snapshot_id, state_archive,
-                    previous=prior_snapshot["snapshot_id"] if prior_snapshot else None,
-                )
+            journal_chunks.pin(conn, segment_id, events_archive)
+            journal_chunks.pin(
+                conn, snapshot_id, state_archive,
+                previous=prior_snapshot["snapshot_id"] if prior_snapshot else None,
+            )
             conn.execute(
                 """
                 INSERT INTO amos_journal_segments(
@@ -4730,11 +4701,7 @@ class SQLiteStore:
                     selected[0]["previous_event_hash"],
                     selected[-1]["checksum"],
                     len(selected),
-                    codec,
-                    sqlite3.Binary(events_blob),
-                    events_digest,
-                    events_bytes,
-                    events_size,
+                    *events_archive.columns(),
                     1,
                     None,
                     created_at,
@@ -4765,11 +4732,7 @@ class SQLiteStore:
                     end_version,
                     selected[-1]["event_id"],
                     selected[-1]["checksum"],
-                    codec,
-                    sqlite3.Binary(state_blob),
-                    state_digest,
-                    state_bytes,
-                    state_size,
+                    *state_archive.columns(),
                     created_at,
                 ),
             )
@@ -4846,8 +4809,7 @@ class SQLiteStore:
                 )
             self._set_meta(conn, "last_journal_compaction_at", created_at)
 
-        if chunked:
-            journal_chunks.collect(self)
+        journal_chunks.collect(self)
         return {
             "status": "completed",
             "segment_id": segment_id,
@@ -4860,18 +4822,18 @@ class SQLiteStore:
                 "partition_seal" if prefix.closing is not None else
                 "partition_extend" if prefix.sealed is not None else "extend"
             ),
-            "segment_uncompressed_bytes": events_bytes,
-            "segment_compressed_bytes": events_size,
-            "snapshot_uncompressed_bytes": state_bytes,
-            "snapshot_compressed_bytes": state_size,
+            "segment_uncompressed_bytes": events_archive.uncompressed,
+            "segment_compressed_bytes": events_archive.compressed,
+            "snapshot_uncompressed_bytes": state_archive.uncompressed,
+            "snapshot_compressed_bytes": state_archive.compressed,
             "pruned_segment_count": len(pruned_segment_ids),
             "pruned_segment_payload_bytes": pruned_payload_bytes,
             "saved_bytes_before_sqlite_reclaim": max(
                 0,
-                events_bytes
+                events_archive.uncompressed
                 + pruned_payload_bytes
-                - events_size
-                - state_size,
+                - events_archive.compressed
+                - state_archive.compressed,
             ),
             "min_events": min_events,
             "retain_tail_events": retain_tail_events,

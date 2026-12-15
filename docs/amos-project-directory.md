@@ -2,7 +2,7 @@
 
 December 14, 2026 · Local `codex/amos-10x` checkouts
 
-**Keep the new format opt-in.** For projects with 1,024 completed task/run pairs, warm load-and-save p95 fell from 123–126 ms to 9–10 ms. The [promotion criteria](amos-next-performance-plan.md) still require lower latency, bounded queues and longer matched runs. These measurements use disposable projects on a shared host.
+**Keep the Jev project directory opt-in.** For projects with 1,024 completed task/run pairs, warm load-and-save p95 fell from 123–126 ms to 9–10 ms. The [promotion criteria](amos-next-performance-plan.md) still require lower latency, bounded queues and longer matched runs. These measurements use disposable projects on a shared host. The [AMOS journal upgrade](../README.md#upgrade-and-verify-the-journal) is independent of the Jev directory layout.
 
 ## Why the size of a project mattered
 

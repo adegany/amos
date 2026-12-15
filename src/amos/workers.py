@@ -165,7 +165,7 @@ class ContinuousMaintenance:
             return result["status"], result["rows"]
 
         spec = cleanup["journal_compaction"]
-        if not spec["enabled"] or not spec["chunked"]:
+        if not spec["enabled"]:
             return "disabled", 0
         queue = service.policy._queue_pressure(cleanup, False)["journal"]
         if queue["rows"] < min(1024, spec["min_events_per_segment"]):
@@ -179,7 +179,7 @@ class ContinuousMaintenance:
             max_events=spec["max_events_per_segment"],
             min_events=spec["min_events_per_segment"],
             retain_tail_events=spec["retain_tail_events"],
-            retain_snapshots=max(2, spec["retain_snapshots"]),
+            retain_snapshots=spec["retain_snapshots"],
             retain_full_segments=spec["retain_full_segments"],
             incremental=True,
             can_publish=allowed,

@@ -150,7 +150,7 @@ DEFAULT_MEMORY_POLICY = {
             "min_events_per_segment": 128,
             "pressure_min_events_per_segment": 64,
             "retain_tail_events": 128,
-            "retain_snapshots": 1,
+            "retain_snapshots": 2,
             "retain_full_segments": 2,
         },
         "sqlite_compaction": {
