@@ -1,8 +1,12 @@
 """Partitioned v2 publication, replay, abort and recovery on private fixtures."""
 
 import json
+import os
+import subprocess
+import sys
 from contextlib import closing
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -183,6 +187,56 @@ def test_interrupted_verification_keeps_proofs_and_live_events(amos, monkeypatch
     assert compact(store, 2)["snapshot_build"] == "partition_extend"
     assert advance(amos, 5) == receipt
     assert amos.verify_replay()["status"] == "ok"
+
+
+@pytest.mark.parametrize("stage", ["commit_start", "committed"])
+def test_exit_on_either_side_of_seal_publication(tmp_path, stage):
+    path = tmp_path / "interrupted.db"
+    with closing(Amos(path)) as service:
+        enable(service.store)
+        for n in range(1, 18):
+            advance(service, n)
+            compact(service.store, 2)
+        receipt = advance(service, 18)
+    child = """
+import os, sys
+from amos import Amos
+from amos.request_context import request_context
+service = Amos(sys.argv[1])
+store = service.store
+store.partition_journal = True
+def exit_at_seal(key, stage):
+    if stage == sys.argv[2] and store.conn.execute(
+        "SELECT max(through_graph_version) FROM amos_journal_snapshots"
+    ).fetchone()[0] == 36:
+        os._exit(17)
+with request_context(deadline_epoch_seconds=None, request_id="seal", trace=exit_at_seal):
+    store.compact_journal_segment(min_events=1, retain_tail_events=0, incremental=True,
+                                  retain_full_segments=1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", child, str(path), stage],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        cwd=tmp_path, timeout=15, check=False,
+    )
+    assert result.returncode == 17
+    with closing(Amos(path)) as reopened:
+        store = reopened.store
+        enable(store)
+        assert len(store.list_live_events()) == (2 if stage == "commit_start" else 0)
+        assert advance(reopened, 18) == receipt
+        if stage == "commit_start":
+            assert compact(store, 2)["snapshot_build"] == "partition_seal"
+        assert manifest(store)["depth"] == 1
+        advance(reopened, 19)
+        compact(store, 2)
+        assert not store.conn.execute("PRAGMA foreign_key_check").fetchall()
+        assert not store.conn.execute(
+            "SELECT 1 FROM amos_journal_chunks c WHERE NOT EXISTS "
+            "(SELECT 1 FROM amos_journal_pins p WHERE p.digest=c.digest)"
+        ).fetchone()
+        assert store.latest_journal_snapshot()["state"] == store.recover_previous_snapshot()["state"]
+        assert reopened.verify_journal_chain()["status"] == reopened.verify_replay()["status"] == "ok"
 
 
 def test_invalid_range_rejected_before_publish(amos):
