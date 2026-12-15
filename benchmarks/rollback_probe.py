@@ -71,7 +71,13 @@ def run(previous, *, partitions=False):
         expected["rollback"] = json.loads(old.stdout)
         with closing(Amos(db)) as current:
             verify(current, expected, packet)
+            if partitions:
+                assert not current.store.conn.execute("SELECT 1 FROM amos_journal_seals").fetchone()
+                assert not current.store.conn.execute(
+                    "SELECT 1 FROM amos_journal_pins WHERE owner LIKE 'sealed:%'"
+                ).fetchone()
             return {"restored": True, "old_reader_and_writer": True, "partition_seals": sealed,
+                    "prior_compaction": partitions,
                     "idempotent_retries": len(expected),
                     "feedback": True, "journal": "ok", "replay": "ok", "integrity": "ok"}
 
@@ -85,6 +91,11 @@ if __name__ == "__main__":
         with closing(Amos(sys.argv[3])) as prior:
             expected, packet = json.load(sys.stdin)
             verify(prior, expected, packet)
-            print(json.dumps(capture(prior, "rollback")))
+            receipt = capture(prior, "rollback")
+            prior.store.compact_journal_segment(
+                min_events=1, retain_tail_events=0, retain_snapshots=1, incremental=True,
+            )
+            verify(prior, expected, packet)
+            print(json.dumps(receipt))
     else:
         print(json.dumps(run(Path(sys.argv[1]).resolve(), partitions="--partition-journal" in sys.argv)))

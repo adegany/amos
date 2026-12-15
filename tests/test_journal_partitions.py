@@ -125,6 +125,66 @@ def test_byte_boundary_and_removals(amos, monkeypatch):
     assert amos.verify_replay()["status"] == "ok"
 
 
+def test_sealed_pins_are_shared_and_retired_in_the_same_commit(amos):
+    store = amos.store
+    enable(store)
+    for version in range(1, 20):
+        advance(amos, version)
+        compact(store, 2)
+    rows = store.conn.execute("SELECT owner, count(*) FROM amos_journal_seals GROUP BY owner").fetchall()
+    assert len(rows) == 1 and rows[0][1] == 2
+    shared = rows[0][0]
+    sealed = {r[0] for r in store.conn.execute(
+        "SELECT digest FROM amos_journal_pins WHERE owner=?", (shared,)
+    )}
+    index = manifest(store)
+    assert sealed == {k for _, _, parts in index["groups"][:index["sealed"]] for k, _ in parts}
+    assert store.conn.execute(
+        "SELECT count(*) FROM amos_journal_pins WHERE owner IN (SELECT snapshot_id FROM amos_journal_seals) "
+        "AND digest IN (SELECT digest FROM amos_journal_pins WHERE owner=?)", (shared,)
+    ).fetchone()[0] == 0
+    # New unpartitioned snapshots fully pin themselves. The series survives
+    # the first retirement, then releases on retirement of its last member.
+    store.partition_journal = False
+    for version in (20, 21):
+        advance(amos, version)
+        compact(store, 2)
+        pins = store.conn.execute(
+            "SELECT count(*) FROM amos_journal_pins WHERE owner=?", (shared,)
+        ).fetchone()[0]
+        assert pins == (len(sealed) if version == 20 else 0)
+        assert amos.verify_replay()["status"] == "ok"
+    assert not store.conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("budget", ["bytes", "time"])
+def test_interrupted_verification_keeps_proofs_and_live_events(amos, monkeypatch, budget):
+    store = amos.store
+    enable(store)
+    for version in range(1, 5):
+        advance(amos, version)
+        compact(store, 2)
+    prior = store.latest_journal_snapshot()
+    proofs = store.journal_proofs.copy()
+    receipt = advance(amos, 5)
+    field = "VERIFY_SLICE_BYTES" if budget == "bytes" else "VERIFY_SLICE_SECONDS"
+    monkeypatch.setattr(journal_chunks, field, 0)
+    checks = []
+
+    def allowed():
+        checks.append(store.in_read_snapshot)
+        return len(checks) < 3
+
+    result = store.compact_journal_segment(min_events=1, incremental=True, retain_tail_events=0,
+                                           can_publish=allowed)
+    assert result["status"] == "deferred" and checks == [True, True, True]
+    assert store.latest_journal_snapshot() == prior and store.journal_proofs == proofs
+    assert len(store.list_live_events()) == 2
+    assert compact(store, 2)["snapshot_build"] == "partition_extend"
+    assert advance(amos, 5) == receipt
+    assert amos.verify_replay()["status"] == "ok"
+
+
 def test_invalid_range_rejected_before_publish(amos):
     store = amos.store
     enable(store)

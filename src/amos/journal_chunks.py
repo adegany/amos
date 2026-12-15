@@ -21,6 +21,12 @@ TOTAL_LIMIT = 32 * 1024**3
 # Partition boundaries are part of the recovery layout. Keep them stable.
 PARTITION_TARGET = 1024**2
 PARTITION_STEPS = 16
+VERIFY_SLICE_BYTES = 8 * 1024**2
+VERIFY_SLICE_SECONDS = 0.020
+
+
+class VerificationDeferred(Exception):
+    """A worker lost admission while validating the pinned prefix."""
 
 
 @dataclass
@@ -30,6 +36,7 @@ class Archive:
     uncompressed: int
     compressed: int
     keys: set[str]
+    sealed_keys: set[str] | None = None
 
 
 @dataclass
@@ -66,7 +73,7 @@ def _boundary(index):
     return sealed, depth, depth >= PARTITION_STEPS or size >= PARTITION_TARGET
 
 
-def extendable(conn, previous, events, *, verified=None, partitioned=False):
+def extendable(conn, previous, events, *, verified=None, partitioned=False, checkpoint=None):
     """Reuse verified v2 maps only for append and head-CAS projections.
 
     Older v2 readers already merge map groups in order. An update to a
@@ -107,6 +114,22 @@ def extendable(conn, previous, events, *, verified=None, partitioned=False):
     groups = []
     known = None
     uncompressed = compressed = total = 0
+    slice_bytes = 0
+    stop = time.monotonic() + VERIFY_SLICE_SECONDS
+
+    def checked(parts):
+        nonlocal slice_bytes, stop
+        for key, length in parts:
+            if checkpoint and (slice_bytes + length > VERIFY_SLICE_BYTES or time.monotonic() >= stop):
+                # Cooperate between chunks, without releasing the SQLite read
+                # snapshot or promoting a partial verification to a proof.
+                check_deadline("journal_prefix")
+                checkpoint()
+                stop = time.monotonic() + VERIFY_SLICE_SECONDS
+                slice_bytes = 0
+            slice_bytes += length
+            yield key, length
+
     for kind, name, parts in index["groups"]:
         check_deadline("journal_prefix")
         size = sum(length for _, length in parts)
@@ -116,17 +139,17 @@ def extendable(conn, previous, events, *, verified=None, partitioned=False):
         if name == "known_edge_ids":
             if kind != "field" or known is not None:
                 raise ValueError("invalid journal known edge ids")
-            known = json.loads(b"".join(_read(conn, k, n)[0] for k, n in parts))
+            known = json.loads(b"".join(_read(conn, k, n)[0] for k, n in checked(parts)))
             continue
         if closing is not None and len(groups) >= sealed:
             # Re-read every changing leaf from the pinned generation. Preserve
             # last-write-wins order, including supersession and head history.
-            values = json.loads(b"".join(_read(conn, k, n)[0] for k, n in parts))
+            values = json.loads(b"".join(_read(conn, k, n)[0] for k, n in checked(parts)))
             if not isinstance(values, dict):
                 raise ValueError("invalid journal partition payload")
             closing.setdefault(name, {}).update(values)
             continue
-        for key, length in parts:
+        for key, length in checked(parts):
             uncompressed += length
             if uncompressed > TOTAL_LIMIT:
                 raise ValueError("journal decode budget exceeded")
@@ -277,6 +300,7 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
         groups.append([kind, name, parts])
     flush()
     index = {"events": isinstance(value, list), "groups": groups}
+    sealed_keys = None
     if prefix:
         index["depth"] = prefix.depth
         if prefix.sealed is not None:
@@ -284,6 +308,8 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             if prefix.closing is not None:
                 index["sealed"] += len(prefix.closing)
                 index["depth"] = 1
+            if not repair:
+                sealed_keys = {key for _, _, parts in groups[:index["sealed"]] for key, _ in parts}
     manifest = canonical_json(index).encode()
     if len(manifest) > MANIFEST_LIMIT:
         raise ValueError("journal manifest too large")
@@ -293,6 +319,7 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
         uncompressed,
         compressed + len(manifest),
         keys,
+        sealed_keys,
     )
 
 
@@ -324,11 +351,54 @@ def read(conn, manifest, checksum, *, event_id=None, chunk_reader=None):
     return result
 
 
-def pin(conn, owner, archive):
+def _share_sealed_pins(conn, owner, previous, keys):
+    """Keep one growing set of pins per uninterrupted series of sealed maps.
+
+    The v2 collector recognizes the underlying pins without knowing about the
+    owners. A full rebuild or an older writer pins its own complete snapshot.
+    Retiring the last snapshot in a series releases the shared pins, including
+    when the delete originates in an older AMOS process.
+    """
+    # DDL joins the first publication. Never run executescript inside a writer.
+    conn.execute("""CREATE TABLE IF NOT EXISTS amos_journal_seals (
+        snapshot_id TEXT PRIMARY KEY, owner TEXT NOT NULL
+    ) WITHOUT ROWID""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS amos_release_journal_seals
+        AFTER DELETE ON amos_journal_snapshots BEGIN
+            DELETE FROM amos_journal_pins WHERE owner = (
+                SELECT s.owner FROM amos_journal_seals AS s
+                WHERE s.snapshot_id=OLD.snapshot_id AND NOT EXISTS (
+                    SELECT 1 FROM amos_journal_seals AS other
+                    WHERE other.owner=s.owner AND other.snapshot_id<>s.snapshot_id
+                )
+            );
+            DELETE FROM amos_journal_seals WHERE snapshot_id=OLD.snapshot_id;
+        END""")
+    row = conn.execute(
+        "SELECT owner FROM amos_journal_seals WHERE snapshot_id=?", (previous,)
+    ).fetchone()
+    shared = row[0] if row else "sealed:" + owner
+    existing = {r[0] for r in conn.execute(
+        "SELECT digest FROM amos_journal_pins WHERE owner=?", (shared,)
+    )}
+    # A valid suffix never replaces a sealed group. Do not keep unrelated
+    # pins indefinitely if the series or ownership metadata is inconsistent.
+    if not existing.issubset(keys):
+        raise ValueError("journal sealed prefix changed")
+    conn.executemany("INSERT INTO amos_journal_pins VALUES(?,?)",
+                     ((shared, key) for key in keys - existing))
+    conn.execute("INSERT INTO amos_journal_seals VALUES(?,?)", (owner, shared))
+
+
+def pin(conn, owner, archive, *, previous=None):
     # FK enforcement also protects concurrent staging against orphan collection.
+    keys = archive.keys
+    if previous and archive.sealed_keys:
+        _share_sealed_pins(conn, owner, previous, archive.sealed_keys)
+        keys = keys - archive.sealed_keys
     conn.executemany(
         "INSERT INTO amos_journal_pins VALUES(?,?)",
-        ((owner, key) for key in archive.keys),
+        ((owner, key) for key in keys),
     )
 
 

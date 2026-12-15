@@ -54,7 +54,10 @@ def measure(store):
 
         def timed(*args, **kwargs):
             started = time.perf_counter_ns()
+            before = store.conn.total_changes
             value = original(*args, **kwargs)
+            if name == "pin":
+                counters["pin_rows"] += store.conn.total_changes - before
             counters[label] += time.perf_counter_ns() - started
             return value
 
@@ -84,13 +87,17 @@ def measure(store):
             max_events=BATCH, min_events=BATCH, retain_tail_events=0, incremental=True
         )
         counters["elapsed"] = time.perf_counter_ns() - started
-    if result.get("snapshot_build") != "extend" or result["compacted_event_count"] != BATCH:
+    expected = {"partition_extend", "partition_seal"} if store.partition_journal else {"extend"}
+    if result.get("snapshot_build") not in expected or result["compacted_event_count"] != BATCH:
         raise ValueError("expected one complete incremental segment")
+    pin_rows = counters.pop("pin_rows")
     return {
+        "pin_rows": pin_rows,
         "ms": {k: round(ns / 1e6, 4) for k, ns in counters.items()},
         "segment_bytes": result["segment_uncompressed_bytes"],
         "snapshot_compressed_bytes": result["snapshot_compressed_bytes"],
         "inherited_proofs": len(store.journal_proofs),
+        "build": result["snapshot_build"],
     }
 
 
@@ -101,19 +108,20 @@ def unpinned(store):
     """).fetchone()[0]
 
 
-def probe(checkpoint, *, drain=False, prefetch=False):
+def probe(checkpoint, *, drain=False, prefetch=False, partition=False):
     """Align the snapshot boundary and retire old segments before timing extensions."""
     replacement = patch.object(journal_chunks, "collect", prefetch_collect) if prefetch else nullcontext()
     with replacement:
-        return dict(_trial(checkpoint, drain), prefetch=prefetch)
+        return dict(_trial(checkpoint, drain, partition), prefetch=prefetch, partition=partition)
 
 
-def _trial(checkpoint, drain):
+def _trial(checkpoint, drain, partition):
     with tempfile.TemporaryDirectory(prefix="amos-segments-") as tmp:
         path = Path(tmp) / "generated.db"
         shutil.copyfile(checkpoint, path)
         with closing(Amos(path)) as service:
             store = service.store
+            store.partition_journal = partition
             version = store.graph_version()
             store.journal_proofs = {}
             initial = unpinned(store)
@@ -161,8 +169,9 @@ def _trial(checkpoint, drain):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drain", action="store_true", help="clear old orphans before timing")
+    parser.add_argument("--partition-journal", action="store_true")
     parser.add_argument("--prefetch", action="store_true", help="select orphan IDs outside the writer")
     parser.add_argument("checkpoints", type=Path, nargs="+", help="offline fixture from history_probe")
     args = parser.parse_args()
-    print(json.dumps([probe(path, drain=args.drain, prefetch=args.prefetch)
+    print(json.dumps([probe(path, drain=args.drain, prefetch=args.prefetch, partition=args.partition_journal)
                       for path in args.checkpoints], sort_keys=True))

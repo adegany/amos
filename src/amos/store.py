@@ -4547,13 +4547,21 @@ class SQLiteStore:
                     "expected_start_graph_version": expected_start,
                     "actual_start_graph_version": actual_start,
                 }
-            prefix = (
-                journal_chunks.extendable(
-                    self.conn, prior_snapshot, selected, verified=self.journal_proofs,
-                    partitioned=self.partition_journal,
-                )
-                if incremental and chunked else None
-            )
+            def checkpoint():
+                if can_publish is not None and not can_publish():
+                    raise journal_chunks.VerificationDeferred()
+                self.cooperative_maintenance_yield(max_seconds=0.001)
+
+            prefix = None
+            if incremental and chunked:
+                try:
+                    prefix = journal_chunks.extendable(
+                        self.conn, prior_snapshot, selected, verified=self.journal_proofs,
+                        partitioned=self.partition_journal,
+                        checkpoint=checkpoint if self.partition_journal else None,
+                    )
+                except journal_chunks.VerificationDeferred:
+                    return {"status": "deferred", "reason": "admission_changed"}
             fold = None
             if (prefix is None and self.journal_proofs is not None and chunked
                     and prior_snapshot and byte_count <= 16 * 1024**2):
@@ -4686,7 +4694,10 @@ class SQLiteStore:
                 }
             if chunked:
                 journal_chunks.pin(conn, segment_id, events_archive)
-                journal_chunks.pin(conn, snapshot_id, state_archive)
+                journal_chunks.pin(
+                    conn, snapshot_id, state_archive,
+                    previous=prior_snapshot["snapshot_id"] if prior_snapshot else None,
+                )
             conn.execute(
                 """
                 INSERT INTO amos_journal_segments(
