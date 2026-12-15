@@ -115,6 +115,7 @@ class Amos:
             self.graph,
             self.mutations,
             self.reasoning,
+            self.retrieval,
         )
         self.views = ViewService(
             self.store,
@@ -407,6 +408,8 @@ class Amos:
         receipt_refs: Sequence[str] | None = None,
         receipt_source_type: str | None = None,
         prior_read: Mapping[str, Any] | None = None,
+        transaction_capture: Mapping[str, Any] | None = None,
+        provenance_read: Mapping[str, Any] | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -420,6 +423,8 @@ class Amos:
             receipt_refs=receipt_refs,
             receipt_source_type=receipt_source_type,
             prior_read=prior_read,
+            transaction_capture=transaction_capture,
+            provenance_read=provenance_read,
             actor=actor,
             scope=scope,
             authorization_context=authorization_context,

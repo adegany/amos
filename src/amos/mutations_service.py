@@ -178,6 +178,7 @@ class MutationService:
         access_policy: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         compact_receipt: bool = False,
+        _captured_at: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(compact_receipt, bool):
             raise ValidationError("compact_receipt must be a boolean")
@@ -197,7 +198,11 @@ class MutationService:
             "scope": dict(scope or {}),
             "access_policy": dict(access_policy or {}),
         })
-        evidence, encoded = prepare_evidence(request_payload)
+        # A guarded transaction can pin the evidence identity before building
+        # its successor. Keep the ordinary capture key and retry digest intact.
+        evidence, encoded = prepare_evidence(
+            {**request_payload, "captured_at": _captured_at} if _captured_at else request_payload
+        )
         request_digest = (
             digest_json(canonical_with_payload(request_payload, encoded))
             if idempotency_key else None

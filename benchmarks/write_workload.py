@@ -29,6 +29,7 @@ class ProjectWrites:
         self.versions = {}
         self.workflow = None
         self.records = None
+        self.bundled = getattr(args, "bundle_project_receipt", False)
         if "save" in kinds:
             from cogito.executive.store import WorkflowStore
             from cogito.projects.records import ProjectRecords
@@ -171,6 +172,31 @@ class ProjectWrites:
             )
         state = atom["payload"]["work_details"]["project_state"]
         lesson = state["learning"].get("review")
+        if self.bundled:
+            from cogito.executive.contracts import digest
+
+            event = store.get_event(row["journal_event_id"])
+            key = (event or {}).get("idempotency_key")
+            if not key or evidence["source_ref"] != "project:transition:" + digest(payload):
+                return False
+            saved = store.get_idempotency(store.conn, self.memory.agent_id, key)
+            transition = store.get_idempotency(store.conn, self.memory.agent_id, evidence["source_ref"])
+            final = store.get_idempotency(store.conn, self.memory.agent_id, key + ":receipt")
+            summary = saved["response"] if saved else {}
+            receipt = store.get_evidence(summary.get("receipt_id", ""))
+            if (not transition or not final or not receipt
+                    or summary.get("capture_id") != ref
+                    or transition["event_id"] != evidence["event_id"]
+                    or final["event_id"] != receipt["event_id"]
+                    or receipt["payload"]["event_id"] != row["journal_event_id"]
+                    or receipt["payload"].get("capture_id") != ref
+                    or saved["event_id"] != row["journal_event_id"]
+                    or ref not in atom["payload"]["source_refs"]):
+                return False
+            if lesson and (version - 1) % 5 == 0:
+                projection = store.get_atom("semantic:jev:project-lesson:" + digest(lesson))
+                if not projection or projection["evidence_refs"] != [lesson, self.definition]:
+                    return False
         return (state["version"] == payload["version"] == version
                 and state["last_receipt_ref"] == ref
                 and (not lesson or store.get_evidence(lesson) is not None))
@@ -254,6 +280,7 @@ class WriteTrace:
             scheduled_wait=round(1000 * (started - scheduled), 4),
             process_cpu=round(1000 * cpu, 4),
             requests=sum(stage == "request" for stage, _ in events),
+            commits=sum(stage == "committed" for stage, _ in events),
             gc=after[0] - before[0], policy_ticks=after[1] - before[1],
             gc_elapsed=round((after[3] - before[3]) / 1e6, 4),
             wal_restart=int(before[2] != after[2]),
@@ -266,6 +293,8 @@ class WriteTrace:
             keys = set().union(*rows)
             result[kind] = {
                 "n": len(rows),
+                "request_counts": dict(Counter(r["requests"] for r in rows)),
+                "commit_counts": dict(Counter(r["commits"] for r in rows)),
                 "p95": {k: sorted(r.get(k, 0) for r in rows)[math.ceil(len(rows) * 0.95) - 1]
                         for k in sorted(keys)},
                 "slowest": sorted(rows, key=lambda r: r["total"], reverse=True)[:5],

@@ -280,6 +280,7 @@ class AmosHTTPServer(ThreadingHTTPServer):
         governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
         checkpoint_every: int = 0,
         checkpoint_changes: int = 0,
+        transaction_captures: bool = False,
         continuous_maintenance: bool = False,
         bounded_maintenance: bool = False,
         partition_journal: bool = False,
@@ -304,6 +305,9 @@ class AmosHTTPServer(ThreadingHTTPServer):
             continuous_maintenance = True
         if (checkpoint_every or checkpoint_changes or continuous_maintenance) and str(db_path) == ":memory:":
             raise ValueError("maintenance workers require a file-backed database")
+        if type(transaction_captures) is not bool:
+            raise ValueError("transaction_captures must be a boolean")
+        self.transaction_captures = transaction_captures
         self.db_path = db_path
         self._connections = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.maintenance_processor_paths = list(maintenance_processor_paths or [])
@@ -1139,6 +1143,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 result = amos.get_canonical_records(**request)
                 if request.get("heads") and request.get("payload_only") and record_read_effects():
                     result["supports_prior_read"] = True
+                    if server.transaction_captures:
+                        result["supports_transaction_capture"] = True
                 return self._write_json(result)
             if path == "/v1/maintenance-leases:acquire":
                 request = dict(body)
@@ -1219,6 +1225,8 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                         "memory transaction profile must be "
                         "'amos.memory-transaction.v1'"
                     )
+                if "transaction_capture" in request and not server.transaction_captures:
+                    raise ValidationError("transaction captures are disabled")
                 atoms = list(request.get("atoms") or [])
                 protected = any(
                     isinstance(atom, Mapping)
@@ -1820,6 +1828,7 @@ def serve(
     governance_principals: Mapping[str, Mapping[str, Any]] | None = None,
     checkpoint_every: int = 0,
     checkpoint_changes: int = 0,
+    transaction_captures: bool = False,
     continuous_maintenance: bool = False,
     bounded_maintenance: bool = False,
     partition_journal: bool = False,
@@ -1834,6 +1843,7 @@ def serve(
         governance_principals=governance_principals,
         checkpoint_every=checkpoint_every,
         checkpoint_changes=checkpoint_changes,
+        transaction_captures=transaction_captures,
         continuous_maintenance=continuous_maintenance,
         bounded_maintenance=bounded_maintenance,
         partition_journal=partition_journal,

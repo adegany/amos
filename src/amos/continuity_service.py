@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, ClassVar
 
 from ._service_support import LOW_HEALTH_STATES, access_visible, scope_visible
@@ -65,6 +66,7 @@ class ContinuityService:
         graph: Any,
         mutations: Any,
         reasoning: Any,
+        retrieval: Any,
     ):
         self.store = store
         self.reasoning = reasoning
@@ -72,6 +74,7 @@ class ContinuityService:
         self._idempotency_hit = access._idempotency_hit
         self._record_idempotency = access._record_idempotency
         self._capture_event = mutations.capture_event
+        self._classify_refs = retrieval.classify_refs
         self._prepare_committed_atom = indexes._prepare_committed_atom
         self._attach_search_index = indexes._attach_search_index
         self._intrinsic_edges_for_atom = graph._intrinsic_edges_for_atom
@@ -400,7 +403,7 @@ class ContinuityService:
         # Older Jev clients stored the full response in a separate capture.
         # Verify BOTH the original operation and the evidence before accepting
         # an upgrade retry, including after either idempotency row was compacted.
-        if key and request.get("receipt_source_type"):
+        if key and request.get("receipt_source_type") and "transaction_capture" not in request:
             existing = self.store.get_idempotency(conn, actor, key)
             if existing is None:
                 return None
@@ -490,6 +493,53 @@ class ContinuityService:
                             }
         return self._idempotency_hit(conn, actor, key, request)
 
+    def _transaction_capture(self, raw, scope, key):
+        """Bind a keyed capture to its canonical ID, scope and explicit timestamp."""
+        capture = self._mapping(raw, "transaction_capture")
+        if set(capture) != {"source_type", "source_ref", "payload", "captured_at", "evidence_id"}:
+            raise ValidationError("invalid transaction_capture fields")
+        for field in ("source_type", "source_ref", "evidence_id", "captured_at"):
+            self._required_text(capture[field], f"transaction_capture.{field}")
+        if capture["source_ref"] in (key, key + ":receipt"):
+            raise ValidationError("transaction_capture requires a distinct key")
+        try:
+            timestamp = datetime.fromisoformat(capture["captured_at"])
+        except ValueError as exc:
+            raise ValidationError("invalid transaction_capture timestamp") from exc
+        if timestamp.tzinfo is None:
+            raise ValidationError("transaction_capture requires an absolute timestamp")
+        identity = {**capture, "scope": scope}
+        expected = identity.pop("evidence_id")
+        if normalize_evidence(identity)["evidence_id"] != expected:
+            raise ValidationError("transaction_capture evidence identity mismatch")
+        return capture
+
+    def _resolve_provenance(self, atoms, scope, read):
+        """Classify external references already cited as sources, preserving order."""
+        refs = set()
+        local = {self._required_text(atom.get("id"), "atom.id") for atom in atoms}
+        for atom in atoms:
+            cited = self._sequence(atom.get("evidence_refs"), "evidence_refs")
+            if not cited:
+                continue
+            payload = self._mapping(atom.get("payload"), "payload")
+            sources = {self._required_text(ref, "source_ref")
+                       for ref in self._sequence(payload.get("source_refs"), "source_refs")}
+            for ref in cited:
+                self._required_text(ref, "evidence_ref")
+                if ref.strip() != ref or ref not in sources or ref in local:
+                    raise ValidationError("provenance_read requires external refs cited as sources")
+                refs.add(ref)
+        classified = self._classify_refs(sorted(refs), scope=scope, **read)
+        if any(classified[key] for key in ("unknown_refs", "denied_refs", "ambiguous_refs")):
+            raise ValidationError("unresolvable memory provenance")
+        evidence = set(classified["evidence_refs"])
+        return [
+            {**atom, "evidence_refs": [ref for ref in atom["evidence_refs"] if ref in evidence]}
+            if atom.get("evidence_refs") else atom
+            for atom in atoms
+        ]
+
     def commit_memory_transaction(
         self,
         *,
@@ -500,6 +550,8 @@ class ContinuityService:
         receipt_refs: Sequence[str] | None = None,
         receipt_source_type: str | None = None,
         prior_read: Mapping[str, Any] | None = None,
+        transaction_capture: Mapping[str, Any] | None = None,
+        provenance_read: Mapping[str, Any] | None = None,
         actor: str = "system",
         scope: Mapping[str, Any] | None = None,
         authorization_context: Mapping[str, Any] | None = None,
@@ -550,6 +602,18 @@ class ContinuityService:
             request_payload["receipt_source_type"] = self._required_text(
                 receipt_source_type, "receipt_source_type"
             )
+        if transaction_capture is not None:
+            if prior_read is None or receipt_source_type is None:
+                raise ValidationError("transaction_capture requires prior_read and a receipt")
+            request_payload["transaction_capture"] = self._mapping(transaction_capture, "transaction_capture")
+        if provenance_read is not None:
+            read = self._mapping(provenance_read, "provenance_read")
+            if (transaction_capture is None or edge_input or evidence_input
+                    or set(read) != {"requester", "target_processor"}):
+                raise ValidationError("invalid provenance_read")
+            for field in read:
+                self._required_text(read[field], f"provenance_read.{field}")
+            request_payload["provenance_read"] = read
         # Pin nested caller data for the entire preparation and retry check.
         # prior_read guards an optimization, not the identity of the write.
         request_payload = copy.deepcopy(request_payload)
@@ -557,6 +621,10 @@ class ContinuityService:
         evidence_input = request_payload["evidence"]
         edge_input = request_payload["edges"]
         head_input = request_payload["head_updates"]
+        if transaction_capture is not None:
+            transaction_capture = self._transaction_capture(
+                request_payload["transaction_capture"], transaction_scope, idempotency_key
+            )
         request_digest = digest(request_payload)
         self._mark_foreground_activity(actor)
 
@@ -573,6 +641,10 @@ class ContinuityService:
             )
             if prior is not None:
                 return prior
+            if provenance_read is not None:
+                atom_input = self._resolve_provenance(
+                    atom_input, transaction_scope, request_payload["provenance_read"]
+                )
             model = self.store.model_identity()
             prepared = prepare_atoms()
             prepared_evidence = [
@@ -587,8 +659,10 @@ class ContinuityService:
             )
             if prior is not None:
                 return prior
-            if model != self.store.model_identity():
-                prepared = prepare_atoms()
+            if provenance_read is not None and atom_input != self._resolve_provenance(
+                request_payload["atoms"], transaction_scope, request_payload["provenance_read"]
+            ):
+                raise CASConflict("reference classification changed during preparation")
             evidence_ids: set[str] = set()
             for item in prepared_evidence:
                 evidence_id = str(item["evidence_id"])
@@ -597,6 +671,28 @@ class ContinuityService:
                         f"duplicate evidence in transaction: {evidence_id}"
                     )
                 evidence_ids.add(evidence_id)
+
+            if transaction_capture is not None:
+                # Match the separate capture's event order and model identity.
+                # A failed guard, CAS or subsequent receipt rolls it back too.
+                ref = transaction_capture["evidence_id"]
+                if (ref in evidence_ids or any(atom["id"] == ref for atom in prepared)
+                        or self.store.reference_records([ref])[ref]):
+                    raise ValidationError("transaction_capture identity already exists")
+                transition = self._capture_event(
+                    source_type=transaction_capture["source_type"],
+                    source_ref=transaction_capture["source_ref"],
+                    payload=transaction_capture["payload"],
+                    _captured_at=transaction_capture["captured_at"],
+                    actor=actor, scope=transaction_scope,
+                    access_policy={"visibility": ["all"], "mutable_by": ["owner"], "sensitivity": "normal"},
+                    idempotency_key=transaction_capture["source_ref"],
+                    compact_receipt=True,
+                )
+                if transition["evidence"]["evidence_id"] != ref:
+                    raise ValidationError("transaction_capture key already used")
+            if model != self.store.model_identity():
+                prepared = prepare_atoms()
 
             prepared_by_id: dict[str, dict[str, Any]] = {}
             for atom in prepared:
@@ -736,6 +832,13 @@ class ContinuityService:
                         actor=actor,
                     )
                 )
+
+            if transaction_capture is not None:
+                ref = transaction_capture["evidence_id"]
+                successor = prepared_by_id[projected_heads[0]["head_ref"]]
+                sources = successor["payload"].get("source_refs")
+                if not isinstance(sources, list) or ref not in sources:
+                    raise ValidationError("transaction_capture must be cited by the successor")
 
             requested_edges: list[dict[str, Any]] = []
             historical_edge_matches_allowed: set[str] = set()
@@ -932,6 +1035,8 @@ class ContinuityService:
                     "evidence_refs": sorted(evidence_ids),
                     "receipt_refs": receipts,
                 }
+                if transaction_capture is not None:
+                    summary["capture_id"] = transaction_capture["evidence_id"]
                 captured = self._capture_event(
                     compact_receipt=self.COMPACT_NESTED_CAPTURE,
                     source_type=receipt_source_type,

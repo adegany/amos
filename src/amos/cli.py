@@ -280,6 +280,10 @@ def _parser() -> argparse.ArgumentParser:
         help="run independent model, journal and receipt workers (default off)",
     )
     http.add_argument(
+        "--transaction-captures", action="store_true",
+        help="allow a keyed evidence capture inside a guarded project update",
+    )
+    http.add_argument(
         "--checkpoint-changes", type=int, default=0,
         help="try a passive checkpoint after N changed rows (default off)",
     )
@@ -515,6 +519,7 @@ def _serve(amos: Amos, args: argparse.Namespace) -> dict[str, Any]:
         db_path,
         checkpoint_every=args.checkpoint_every,
         checkpoint_changes=args.checkpoint_changes,
+        transaction_captures=args.transaction_captures,
         continuous_maintenance=args.continuous_maintenance,
         bounded_maintenance=args.bounded_maintenance,
         partition_journal=args.partition_journal,

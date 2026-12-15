@@ -279,6 +279,8 @@ def run(args):
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
         if args.checkpoint_changes:
             options["checkpoint_changes"] = args.checkpoint_changes
+        if args.bundle_project_receipt:
+            options["transaction_captures"] = True
         if args.continuous_maintenance:
             options["continuous_maintenance"] = True
         if args.bounded_maintenance:
@@ -340,6 +342,10 @@ def run(args):
             if not hasattr(client, "reuse_loaded_project"):
                 raise ValueError("requires the paired Jev client with guarded load reuse")
             client.reuse_loaded_project = True
+        if args.bundle_project_receipt:
+            if not hasattr(client, "bundle_project_receipt"):
+                raise ValueError("requires the paired Jev client with transaction capture support")
+            client.bundle_project_receipt = True
         if args.repeat_work_read:
             client.reuse_project_snapshot = False
         try:
@@ -912,6 +918,7 @@ if __name__ == "__main__":
     parser.add_argument("--full-captures", action="store_true")
     parser.add_argument("--repeat-work-read", action="store_true")
     parser.add_argument("--reuse-loaded-project", action="store_true")
+    parser.add_argument("--bundle-project-receipt", action="store_true")
     parser.add_argument(
         "--active-limit", type=int, help="private fixture active record capacity"
     )
@@ -948,7 +955,7 @@ if __name__ == "__main__":
         args.post_policy_seconds and not args.settle_seconds
     ) or (args.history_probe and not args.sample_seconds) or (args.pinned_reader and not args.history_probe):
         parser.error("invalid time window, post-policy wait or history settings")
-    if args.repeat_work_read and args.reuse_loaded_project:
+    if args.repeat_work_read and (args.reuse_loaded_project or args.bundle_project_receipt):
         parser.error("incompatible project read options")
     if args.project_lifetime < 2:
         parser.error("a lifecycle requires at least two revisions")
