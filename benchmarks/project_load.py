@@ -34,18 +34,33 @@ READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
 
 
 def project_capacity(service, kinds, calls):
-    """Estimate the minimum capacity to keep the fixture and new projects active."""
-    policy = service.memory_policy()["decay"]
+    """Forecast the retention floor. Learning and other transient rows add pressure."""
+    memory_policy = service.memory_policy()
+    policy = memory_policy["decay"]
     cycles, extra = divmod(calls, len(kinds))
     starts = cycles * kinds.count("transition") + kinds[:extra].count("transition")
-    count = service.store.conn.execute(
-        "SELECT count(*) FROM amos_atoms WHERE lifecycle_state='active' AND deleted=0"
-    ).fetchone()[0]
+    counts = dict(service.store.conn.execute(
+        "SELECT lifecycle_state,count(*) FROM amos_atoms WHERE deleted=0 AND "
+        "lifecycle_state IN ('active','proposed') GROUP BY lifecycle_state"
+    ))
+    count, proposed = counts.get("active", 0), counts.get("proposed", 0)
+    active = count + starts
+    enabled = memory_policy["enabled"] and policy["enabled"]
     threshold = min(policy["max_atoms"], policy["max_active_atoms"])
+    ratio = float(policy.get("pressure_low_water_ratio", 0.8) or 0.8)
+    # A catch-up pass can keep archiving after a transient high-water event
+    # even if the projected population never reaches that trigger by itself.
+    populations = ((active, policy["max_active_atoms"]),
+                   (active + proposed, policy["max_atoms"]),
+                   (proposed, policy["max_proposed_atoms"]))
     return {
-        "initial_active": count, "new_open_heads": starts,
-        "active_retention_minimum": count + starts, "pressure_at": threshold,
-        "pressure_expected": bool(policy["enabled"] and count + starts >= threshold),
+        "initial_active": count, "initial_proposed": proposed, "new_open_heads": starts,
+        "active_retention_minimum": active, "pressure_at": threshold,
+        "pressure_expected": bool(enabled and any(n >= cap for n, cap in populations)),
+        "catchup_active_target": max(1, int(threshold * ratio)),
+        "catchup_retention_risk": bool(enabled and any(
+            n > max(1, int(cap * ratio)) for n, cap in populations
+        )),
     }
 
 
@@ -328,8 +343,10 @@ def run(args):
                 raise ValueError("stage timing requires an instrumented client")
             writes = ProjectWrites(path, memory, kinds, args)
             capacity = project_capacity(server.amos, kinds, args.calls)
-            if capacity["pressure_expected"]:
-                print(json.dumps({"warning": "project retention pressure", **capacity}),
+            if capacity["pressure_expected"] or capacity["catchup_retention_risk"]:
+                warning = ("project retention pressure" if capacity["pressure_expected"]
+                           else "retention at risk during lifecycle catch-up")
+                print(json.dumps({"warning": warning, **capacity}),
                       file=sys.stderr, flush=True)
         except BaseException:
             client.close()
@@ -784,7 +801,8 @@ def run(args):
                 "post_policy": post_policy,
                 "policy_profile": profile.report() if profile else None,
                 "history": {
-                    size: probe(file, bounded=args.bounded_maintenance, pinned=args.pinned_reader)
+                    size: probe(file, bounded=args.bounded_maintenance, pinned=args.pinned_reader,
+                                segments=args.segment_probe)
                     for size, file in checkpoints.items()
                 },
                 "windows_ms": {
@@ -873,6 +891,8 @@ if __name__ == "__main__":
     parser.add_argument("--trace-policy", action="store_true")
     parser.add_argument("--history-probe", action="store_true",
                         help="diagnostic only, replay isolated copies near 5k, 25k, 55k, 100k")
+    parser.add_argument("--segment-probe", action="store_true",
+                        help="measure fixed capture batches on each offline history after collection")
     parser.add_argument("--pinned-reader", action="store_true")
     parser.add_argument("--window-seconds", type=int, default=0)
     parser.add_argument("--post-policy-seconds", type=int, default=0,
@@ -915,6 +935,8 @@ if __name__ == "__main__":
         parser.error("invalid fixture capacity")
     if not args.stress and args.segment_events != 64:
         parser.error("segment override requires --stress")
+    if args.segment_probe and not (args.history_probe and args.bounded_maintenance):
+        parser.error("use --segment-probe with --history-probe and --bounded-maintenance")
     if args.post_policy_seconds < 0 or args.window_seconds < 0 or (
         args.post_policy_seconds and not args.settle_seconds
     ) or (args.history_probe and not args.sample_seconds) or (args.pinned_reader and not args.history_probe):

@@ -3,7 +3,7 @@
 import sqlite3
 import subprocess
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 
 import pytest
@@ -186,6 +186,63 @@ def test_capacity_excludes_protected_heads_before_pressure(amos):
     cleanup = health["pressure_cleanup"]
     assert cleanup["protected_active_heads"] == 1
     assert cleanup["remaining_capacity_after_heads"] == cleanup["eligible_policyless_count"] == 0
+
+
+def test_capacity_warns_below_trigger_when_catchup_can_archive_live_seeds(amos):
+    from benchmarks.project_load import project_capacity
+
+    amos.configure_memory_policy(decay={
+        "max_atoms": 2048, "max_active_atoms": 4096, "pressure_low_water_ratio": 0.8,
+    })
+    # The 800-seed stress fixture needs at least 1,808 active records.
+    forecast = project_capacity(amos, ["transition"], 1808)
+    assert forecast["catchup_active_target"] == 1638
+    assert forecast["catchup_retention_risk"] and not forecast["pressure_expected"]
+    assert not project_capacity(amos, ["transition"], 1638)["catchup_retention_risk"]
+    amos.configure_memory_policy(enabled=False)
+    disabled = project_capacity(amos, ["transition"], 2049)
+    assert not disabled["pressure_expected"] and not disabled["catchup_retention_risk"]
+
+
+def test_segment_probe_uses_an_independent_copy(amos, tmp_path):
+    from benchmarks.history_probe import backup, probe
+
+    add(amos, "checkpoint-seed")
+    version = amos.store.graph_version()
+    path = tmp_path / "frozen.db"
+    backup(amos.store, path)
+    saved = path.read_bytes()
+    result = probe(path, lanes=(), bounded=True, segments=True)["equal_captures"]
+    assert result["journal"] == result["replay"] == "ok"
+    assert result["start_revision"] == version and result["final_unpinned"] == 0
+    assert len(result["measurements"]) == 9 and result["events_per_segment"] == 128
+    assert result["median_ms"]["writer"] >= result["median_ms"]["publication"] > 0
+    assert amos.store.graph_version() == version and saved == path.read_bytes()
+
+
+def test_probe_collector_rechecks_late_pins_and_competing_deletes(amos, monkeypatch):
+    from benchmarks.journal_probe import prefetch_collect
+
+    store = amos.store
+    with store.transaction() as conn:
+        conn.executemany("INSERT INTO amos_journal_chunks VALUES(?,?)",
+                         [(k, b"x") for k in ("new-pin", "orphan", "removed", "existing")])
+        conn.execute("INSERT INTO amos_journal_pins VALUES('prior', 'existing')")
+    transaction = store.transaction
+
+    @contextmanager
+    def race(*args, **kwargs):
+        with transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO amos_journal_pins VALUES('next', 'new-pin')")
+            conn.execute("DELETE FROM amos_journal_chunks WHERE digest='removed'")
+        with transaction(*args, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(store, "transaction", race)
+    prefetch_collect(store)
+    assert {r[0] for r in store.conn.execute("SELECT digest FROM amos_journal_chunks")} == {
+        "new-pin", "existing"
+    }
 
 
 def test_bounded_workset_is_connection_local(tmp_path):

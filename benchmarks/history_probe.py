@@ -97,7 +97,8 @@ class PhaseRecorder:
         }
 
 
-def probe(checkpoint, *, lanes=("policy", "journal", "model"), pinned=False, bounded=False):
+def probe(checkpoint, *, lanes=("policy", "journal", "model"), pinned=False,
+          bounded=False, segments=False):
     """Each lane receives its own disposable, byte-identical checkpoint."""
     report = {}
     for lane in lanes:
@@ -146,4 +147,10 @@ def probe(checkpoint, *, lanes=("policy", "journal", "model"), pinned=False, bou
                     "journal": service.verify_journal_chain()["status"],
                     "replay": service.verify_replay()["status"],
                 }
+    if segments:
+        if __package__:
+            from .journal_probe import probe as segment_probe
+        else:
+            from journal_probe import probe as segment_probe
+        report["equal_captures"] = segment_probe(checkpoint, drain=True)
     return report
