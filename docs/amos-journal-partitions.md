@@ -2,7 +2,9 @@
 
 14 December 2026 · Isolated `codex/amos-10x` worktrees · AMOS `6019f1e` and Cogito-Jev `998499d`
 
-**Hold promotion.** The [architecture review](amos-architecture-review.md) covers the growing-project test and recommendations.
+> **Historical trial.** The current writer always produces v2. Use the [upgrade procedure](operations.md#upgrade-an-existing-journal) for existing stores.
+
+**The trial fell short of the release criteria.** The [architecture review](amos-architecture-review.md) covers the growing-project test and recommendations.
 
 ## What changed in the journal
 
@@ -79,7 +81,7 @@ Both 100/s runs stopped after three consecutive five-second samples exceeded the
 
 All checks used generated data, loopback servers on disposable ports and temporary files. Both repositories stayed on `codex/amos-10x`. No live service configuration, production database or main checkout was changed. The benchmarks ran at reduced scheduling priority on a shared host. The early experiments overlapped. The final endurance workloads ran one at a time from frozen sources. Some project probes and regression tests shared the host during the final 100/s run. Hardware and filesystem contention limit causal claims.
 
-The [verification record](../benchmarks/results/journal-partitions/verification.json) covers the AMOS suite, selected Jev suites and recall parity. Tests include process exit on either side of journal publication and the project commit, interrupted verification, a pinned WAL reader, ownership retirement, a corrupted leaf and manifest, stale and hidden data, conflicting keys, ambiguous references, a failed last insert, a lost HTTP response, a server downgrade, and Jev rebuilding its scheduling index after a missed update. The [rollback probe](../benchmarks/results/journal-partitions/rollback-pins.json) restored an independent backup. The preceding side-branch AMOS reader and writer at `11cc385` opened the newer journal, verified a post-backup write, appended a new event and compacted. The current writer verified the result and checked that shared pins were released. Compatibility with the original production AMOS build is unproven.
+The [verification record](../benchmarks/results/journal-partitions/verification.json) covers the AMOS suite, selected Jev suites and recall parity. Tests include process exit on either side of journal publication and the project commit, interrupted verification, a pinned WAL reader, ownership retirement, a corrupted leaf and manifest, stale and hidden data, conflicting keys, ambiguous references, a failed last insert, a lost HTTP response, a server downgrade, and Jev rebuilding its scheduling index after a missed update. The [rollback probe](../benchmarks/results/journal-partitions/rollback-pins.json) restored an independent backup. The preceding side-branch AMOS reader and writer at `11cc385` opened the newer journal, verified a post-backup write, appended a new event and compacted. The current writer verified the result and checked that shared pins were released. This exercised a previous v2 reader. A v1-only reader cannot read these archives.
 
 For a side-branch rollback, stop new bundled saves, reconcile any in-flight keyed requests with the supporting server and disable Jev bundling. Then disable the new server options. The v2 writer can keep the ownership table and trigger. Preserve the current database and WAL. Rolling back to the independent backup alone would discard newer writes.
 

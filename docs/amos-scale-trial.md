@@ -1,6 +1,8 @@
 # AMOS scale trial on codex/amos-10x
 
-14 December 2026 · Development only · **Hold promotion**
+14 December 2026 · Development only
+
+> **Historical trial.** The v1 writer option was retired. See [journal migration](operations.md#upgrade-an-existing-journal) for the current procedure.
 
 The 80-record frame trial improved caller p95 from **1,835.739 ms to 36.996 ms** while completing **0.5 and 6.0 requests/s**, respectively. This is a 49.6× p95 improvement at 12× the paced rate. Both samples lasted about 48 seconds. They establish a useful short-run result. Neither sample establishes sustainable capacity.
 
@@ -102,4 +104,4 @@ The last command should exit 1 for these short runs. The pair check requires an 
 2. Size the active set and maintenance throughput from the target project distribution. Include a noisy project, concurrent project starts, protected and closed heads, large evidence, deeper histories and pressure. Verify quality against known answers, contradictions and mandatory evidence. Compare cold and warm paths at the same load. Keep the branch defaults separate from any proposed configuration changes.
 3. Use a dedicated host and volume for a representative sanitized copy. The earlier review estimated about 60 GiB for the source and 600 GiB for proportional byte growth before backups, WAL and temporary space. Measure migration locks and disk peaks, recovery time, publication age, queue slopes and WAL behavior. Rehearse rollback on an independent backup with verified evidence, feedback and idempotency. No production-sized migration or restore has been performed.
 4. Find the highest sustainable matched baseline meeting class limits, then run three independent one-hour trials at 10× that rate and a 24-hour soak with simultaneous growth. The short tests already miss release criteria. Those long tests and any production shadowing remain pending.
-5. Deploy the compatible AMOS reader before a Jev client using new request fields. Keep the old writer format during initial compatibility checks and verify the setting on a disposable copy. Old binaries cannot read v2 journal data. Reverting the writer flag alone cannot downgrade existing chunks. Keep a verified pre-upgrade copy and an explicit plan to preserve any subsequent writes. Do not direct a prior reader at a migrated store.
+5. The original test plan called for checking compatibility before changing the journal format. The current writer always uses v2. Rehearse any upgrade on a verified copy and keep v1-only readers off the upgraded store.

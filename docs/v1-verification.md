@@ -3,7 +3,9 @@
 This document maps the verified implementation boundary in
 [`v1-local-contract.md`](v1-local-contract.md) to code and tests. The checked-in
 runtime profile is one AMOS HTTP service process with one service-owned SQLite
-store. Postgres DDL is a future migration contract, not a verified backend.
+store. See the [architecture](architecture.md) and
+[operations guide](operations.md) for the current profile. PostgreSQL DDL
+describes a future adapter.
 
 Status terms:
 
@@ -33,18 +35,25 @@ Status terms:
 | Readiness, inventory diagnostics, and retryable HTTP failures | `src/amos/http_api.py`, `src/amos/diagnostics_service.py` | `tests/test_cli_http.py` |
 | Journal compaction eligibility and snapshot recovery | `src/amos/store.py`, `src/amos/journal_replay.py` | `tests/test_storage_compaction.py`, including `test_ineligible_journal_compaction_does_not_decode_archives` (below-threshold skip without decoding retained state) |
 | SQLite concurrency and maintenance fairness | `src/amos/store.py`, `src/amos/service.py`, `src/amos/index_service.py`, `src/amos/policy_service.py` | `tests/test_concurrency.py` |
+| Exact reads, observation mode and diagnostic admission | `src/amos/http_api.py`, `src/amos/request_context.py`, `src/amos/continuity_service.py` | `tests/test_observation_reads.py`, `tests/test_cli_http.py` |
+| Guarded project writes, compact capture and transaction receipts, verified evidence | `src/amos/continuity_service.py`, `src/amos/mutations_service.py`, `src/amos/store.py` | `tests/test_transaction_capture.py`, `tests/test_write_latency.py` |
+| Pinned model inputs and online publication under writes | `src/amos/index_service.py`, `src/amos/_lsa_worker.py`, `src/amos/store.py` | `tests/test_continuous_maintenance.py`, `tests/test_scale_contracts.py` |
+| Worker admission, paced publication, grouped inputs and scheduled work | `src/amos/workers.py`, `src/amos/policy_workset.py`, `src/amos/policy_service.py` | `tests/test_bounded_maintenance.py`, `tests/test_continuous_maintenance.py` |
+| Journal format, offline conversion, fallback recovery and evidence-only page advancement | `src/amos/journal_chunks.py`, `src/amos/store.py`, `src/amos/reasoning_service.py` | `tests/test_scale_recovery.py` |
+| Incremental snapshots, sealing, ownership, corruption and interrupted publication | `src/amos/journal_chunks.py`, `src/amos/journal_fold.py`, `src/amos/store.py` | `tests/test_journal_partitions.py`, `tests/test_continuous_maintenance.py` |
+| Workload validation and regression checks | `benchmarks/project_load.py`, `benchmarks/check_load.py` | `tests/test_scale_load.py`, `tests/test_scale_gate.py`, `tests/test_benchmark.py` |
 | HTTP and CLI adapters | `src/amos/http_api.py`, `src/amos/cli.py` | `tests/test_cli_http.py` |
 | Mirror Agent reference integration | `usage_examples/mirror_agent/mirror_agent_demo.py`, `usage_examples/mirror_agent/mirror_agent_ui.py` | `tests/test_mirror_agent_demo.py` (packets, frames/pages, exact lookup, canonical graph metadata, governed proposals, truthful feedback, browser endpoints) |
 | JSON Schema artifacts | `schemas/*.schema.json`, dependency-free runtime mirror in `src/amos/schemas.py` | `tests/test_schema_and_mutations.py::test_runtime_enforces_typed_payload_contracts`, `tests/test_schema_and_mutations.py::test_runtime_enforces_json_schema_property_types_and_score_bounds` |
 | Canonical interaction continuity | `src/amos/continuity_service.py`, `schemas/memory_transaction.schema.json`, `schemas/memory_head.schema.json`, `schemas/cognitive_workspace.schema.json`, `schemas/interaction_projection.schema.json` | `tests/test_continuity.py` |
-| SQLite migration | `migrations/sqlite/001_initial.sql` | Migration smoke command below |
+| SQLite setup | `migrations/sqlite/001_initial.sql` for the initial tables, `src/amos/store.py` for runtime schema initialization and updates | Initial migration check below, store and recovery tests above |
 | Postgres target contract | `migrations/postgres/001_initial.sql` | Artifact only; runtime verification is intentionally absent |
 
 ## Acceptance status
 
 | Gate | Status | Current verification evidence and boundary |
 | --- | --- | --- |
-| Schema | Implemented | Envelope/payload separation, required fields, property types, enum constraints, and score bounds are tested. |
+| Schema | Partial | Envelope separation, required fields, property types, enum constraints and scores are tested. [Some optional HTTP fields](v1-local-contract.md#11-authoritative-schema-format) are absent from the static schemas. |
 | Journal | Implemented | Events include authorization context, expected versions, checksums, and projection status. |
 | Projection | Implemented | Canonical mutations append events and project graph changes transactionally. |
 | Replay | Implemented | `DiagnosticsService.verify_replay()` rebuilds from the latest compressed snapshot plus the live tail. Chain verification checks retained event bodies and truthfully labels older digest-only segment boundaries. |
@@ -56,28 +65,66 @@ Status terms:
 | Deletion | Partial | Expired atom/edge payload rows are physically purged behind tombstones and retired identities; hot indexes/cache and compacted journal bodies are removed. External evidence archives, key management, and backups are not owned by v1-local. |
 | Capacity | Partial | Used SQLite main-file bytes plus WAL drive one pressure mode, maintenance escalation, and packet degradation. Per-tier and external-store budgets are planned. |
 | SMP and processor packs | Implemented | Deterministic proposal envelopes, review gates, low-risk auto-commit policy, and external processor loading are tested. |
-| Memory policy | Implemented | Background and forced deterministic maintenance, decay, cleanup, distillation, index refresh, cache invalidation, and journal summaries are tested. |
-| Concurrency | Implemented for one process | Composite reads are revision-pinned, writers use FIFO database-scoped admission across connections, HTTP reads queue policy work in the background, policy execution is single-flight, cleanup/index/decay writes are batched, and stale steward, decay, and derived-index plans fail closed. Multi-process coordination remains a production-adapter concern. |
+| Memory policy | Implemented | Scheduled and forced policy, cleanup, distillation, and opt-in model, journal and idempotency workers are covered. Independent workers respect admission and policy checks. |
+| Concurrency | Implemented for one process | Tests cover pinned reads, deadlines, FIFO writer admission, single-flight scheduled policy, bounded cleanup and safe model publication when text changes. The store can publish an earlier coherent model and identify it as stale. |
 | Performance | Evidence plus bounded smoke checks | `benchmarks/benchmark_amos.py` measures canonical writes, exact lookup, cold/warm recall, deliberation, root-provenance analysis, frames and pages, maintenance, replay, and the complete SQLite DB/WAL/SHM footprint. `tests/test_benchmark.py` requires deliberation and root-provenance p95 latency below one second on a 24-atom workload. Production-scale acceptance thresholds are planned. |
 | Observability | Implemented with declared constants | Health, capacity, index freshness, retrieval outcomes, and deletion residuals are reportable. Projection lag is fixed at zero for the transactional single-process profile. |
 | Procedure policy | Implemented | Procedures are advisory; autonomous execution is denied by default. |
 | LLM reviewer default | Implemented | Disabled and non-authoritative by default. |
 | Durable-agent identity | Documentation contract | Agent identity is distinct from processor/model identity; dedicated runtime enforcement remains integration work. |
 
+## Performance evidence
+
+Run a small local measurement in a fresh checkout. The benchmark creates a
+temporary store by default. Only use a disposable path if passing `--db`.
+
+```sh
+python3 benchmarks/benchmark_amos.py --atoms 24 --retrievals 2 \
+  --exact-lookups 2 --reasoning-frames 1 --max-items 8 --markdown
+```
+
+This measures the **in-process API**. Add `--run-policy` to time a forced
+maintenance pass. It does not exercise HTTP, concurrent callers or continuous
+workers. Record the database size, fixture, machine, model configuration and
+load before comparing latency across runs.
+
+The December 14 studies are historical measurements on specific revisions.
+Their promotion, rollback and branch instructions applied to those trials.
+Use [current server settings](operations.md#choose-a-server-profile) and
+[the current journal upgrade procedure](operations.md#upgrade-an-existing-journal)
+for deployment.
+
+| Question | Evidence and boundary |
+| --- | --- |
+| Which reads improved? | The [scale trial](amos-scale-trial.md) separated frame, packet, exact lookup and write costs. The [scoped review](scoped-counterevidence-review-20261211.md) covers retrieval quality. |
+| How much time is spent on writes? | The [HTTP write study](amos-write-latency.md) separates project creation and updates. The [architecture review](amos-architecture-review.md) tracks growth as one project's history grows. |
+| Can maintenance keep up? | [Sustained traffic](amos-sustained-maintenance.md) and [bounded worker trials](amos-bounded-maintenance.md) measure model inputs, journal age, cleanup and queue depth. Some runs selected the optional native solver. |
+| How do snapshots and project state scale? | [Partition tests](amos-journal-partitions.md), [operation history](amos-project-operations.md) and [compact directories](amos-project-directory.md) exercise different data shapes and client versions. |
+| What remains unproven? | The [qualification plan](amos-next-performance-plan.md) defines a matched control and per-class latency targets. The [load checker](../benchmarks/check_load.py) rejects unsuitable comparisons. |
+
+In the [large-project mixed workload](../benchmarks/results/project-directory/mixed.json),
+four clients used six request classes. At 20 calls/s the final run completed
+1,800 calls with a save p95 of 31.32 ms and a peak of two outstanding calls.
+At 100 calls/s the two one-minute trials peaked at 19 and 15 outstanding
+calls, above the limit of four. Earlier hour-long results used other workloads.
+A tenfold throughput increase with a tenfold reduction in every class's p95
+remains unverified.
+
 ## Verification commands
 
 ```bash
-python -m compileall src
-python -m pytest -q
-PYTHONPATH=src python -m amos.cli --db /tmp/amos.sqlite3 memory-policy
-python - <<'PY'
+python3 -m compileall -q src
+python3 -m pytest -q
+db="$(mktemp -d)/check.sqlite3"
+PYTHONPATH=src python3 -m amos.cli --db "$db" memory-policy
+python3 - <<'PY'
 import json
 from pathlib import Path
 for path in sorted(Path("schemas").glob("*.json")):
     json.loads(path.read_text())
 print("schemas ok")
 PY
-python - <<'PY'
+python3 - <<'PY'
 import sqlite3
 from pathlib import Path
 conn = sqlite3.connect(":memory:")

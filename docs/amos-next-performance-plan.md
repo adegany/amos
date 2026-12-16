@@ -2,6 +2,8 @@
 
 14 December 2026 · Proposed work after [sustained maintenance qualification](amos-sustained-maintenance.md) · No production change
 
+> **Historical plan.** Some proposals have since shipped. Compare the [current architecture](architecture.md) with the [remaining targets](roadmap.md#current-hardening).
+
 [Implementation and qualification results](amos-bounded-maintenance.md) cover the follow-up trials, remaining bottlenecks and reasons to hold promotion.
 
 **First make the cost of an existing request independent of unrelated history.** Keep the continuous workers opt-in. They meet the tested maintenance-age budget, but average throughput conceals stalls. In parallel, measure the minimum cost of a single durable operation. That will tell us whether the current write path can reach a tenth of today's latency even with empty queues.

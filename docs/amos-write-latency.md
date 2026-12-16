@@ -1,6 +1,8 @@
 # AMOS write latency trial
 
-14 December 2026 · Local development only · **Hold production promotion**
+14 December 2026 · Local development only
+
+> **Historical trial.** For current retry and capture behavior, see [atomic writes and retries](developer-guide.md#atomic-writes-and-retries).
 
 **The repeated 40 ms HTTP delay is fixed.** Creating a project and advancing one now have separate tests. In three 1,000-update runs, warm p95 fell from 56.89–57.00 ms on the previous side branch to 8.35–8.46 ms. The original implementation took 18.22 ms in a separate 1,000-update control. The branch recovers its earlier regression and improves on the original. It still misses the 10× release goal.
 

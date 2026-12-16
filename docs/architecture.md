@@ -1,0 +1,161 @@
+# How AMOS stores and recalls memory
+
+The [v1-local profile](v1-local-contract.md) runs in one process with one
+service-owned SQLite database. The [HTTP adapter](../src/amos/http_api.py)
+lends each active request an [`Amos` instance](../src/amos/service.py) with
+its own connection. The CLI and embedded Python callers use the same service
+API. The shared writer queue and maintenance coordination live in that process.
+
+## Follow a project save
+
+Suppose two clients read the same project and try to publish a successor.
+The project head identifies a typed series by scope, kind and ID. It points to
+a specific atom and carries the series version. That version orders one
+project. The graph version counts journal events across the store.
+
+1. **Read a consistent base.** `POST /v1/canonical-records:batch-get` resolves
+   exact records and heads together. The client keeps the prior reference and
+   version. A client that negotiated `prior_read` may also keep the digest of
+   the exact payload it read.
+2. **Prepare the change.** The client supplies a stable actor, idempotency
+   key, source records, successor atom and expected head. The
+   [transaction service](../src/amos/continuity_service.py) freezes the inputs
+   and prepares reusable work before entering the writer where possible.
+3. **Check under the writer.** A retry of the same committed request resolves
+   through the stored key. A changed request under the same key conflicts.
+   For new work, AMOS checks access, identity, references and the expected
+   head against current state. The optional prior-read guard rechecks visibility
+   and the payload digest. A second writer starting from a displaced head must
+   refresh before proposing a different update.
+4. **Commit once.** SQLite commits the canonical records, head changes,
+   journal events and retry state together. With a bundled project capture
+   and receipt, one commit produces three linked events in order. They record
+   the incoming evidence, memory transaction and receipt evidence. A failure
+   before commit rolls back the entire group.
+5. **Read the result.** A caller that lost the reply can retry the original
+   request. `POST /v1/memory-transactions:observe` exposes an access-filtered
+   commit boundary by event ID. `POST /v1/memory-series:versions:get` resolves
+   historical versions. Neither operation decides whether the claim was true.
+
+The [client guide](developer-guide.md#atomic-writes-and-retries) covers
+negotiation and the [failure tests](../tests/test_transaction_capture.py)
+exercise conflicting keys, aborted commits and recovery after process exit.
+
+## What persists
+
+| State | Role and recovery |
+| --- | --- |
+| Atoms, evidence, edges and tombstones | Typed content, sources, relationships, lifecycle and access metadata. The host remains responsible for external objects named by a source reference. |
+| Series heads and version history | Indexed projections of committed transitions. An interaction stream orders immutable messages. A separate discourse head versions interpretations of those messages. |
+| Journal, snapshots and receipts | Checksum-linked events define the commit order. Retained snapshots plus the live tail support replay. Older compact receipts preserve identifiers and checksums after event bodies expire. |
+| Idempotency records | Bind a caller's key to a request digest and result. Cleanup can reduce a large reply to a receipt. Repeating the key cannot recover discarded bytes. |
+| Text rows, model inputs, latent vectors and packet cache | Derived state. A new canonical revision invalidates older packet-cache keys. A bounded number of stale rows can be retired on each ordinary write. |
+| Retrieval feedback | Packet membership lets AMOS check which records were actually returned. A client can report use or correction even after the response cache evicts an entry. |
+
+### Compact projects are a client format
+
+A client can store immutable evidence pages and reference them from a small
+project head. The paired Cogito-Jev release enables four `amos_project_writes`
+settings. They illustrate one client's use of the AMOS transaction contract.
+
+| Jev setting | What changes on an eligible save |
+| --- | --- |
+| `reuse_loaded_project` | Reuses the loaded project under a version, visibility and digest check. |
+| `bundle_project_receipt` | Commits transition evidence, the new head and its receipt together. |
+| `compact_project_operations` | Uses `operation_history` to locate immutable pages of prior results. |
+| `compact_project_work` | At 128 combined work and run references, stores a verified base and changes in `execution_directory`. |
+
+Either compact layout implies bundled receipts. Jev converts existing
+projects on eligible saves. A directory change beyond 32 distinct keys or
+4,096 encoded bytes writes a new base. The server advertises the required
+capabilities on ordinary exact reads. `--transaction-captures` alone cannot
+convert a client's records.
+
+AMOS validates and commits the evidence with the guarded head. Jev chooses the
+layout, checks page identity and reconstructs the maps. An exact raw atom can
+therefore look different from the project a user sees. Keep compatible readers
+for historical revisions and preserve the referenced evidence. Disabling
+compact writes leaves earlier revisions in their original format. See the
+[operation history](amos-project-operations.md#what-changed) and
+[directory](amos-project-directory.md#why-the-size-of-a-project-mattered) studies.
+
+## How a read becomes context
+
+The [store](../src/amos/store.py) pins a WAL snapshot for composite reads.
+Later cache and feedback writes take a separate short transaction. This lets
+a reader finish a coherent response while canonical writes continue.
+
+- **Exact reads** resolve supplied IDs or typed heads. A missing or hidden
+  reference never authorizes substituting a similar record. Use observation
+  reads for dashboards that do not need feedback receipts.
+- **Associative packets** combine a bounded candidate scan with lexical,
+  latent and graph candidates. [Ranking](../src/amos/retrieval_service.py)
+  uses the requested scope, role, lifecycle mode, cues and attention context.
+  Inspect conflicts, omissions, degradation and truncation before relying
+  on a result. A high score confers no authority.
+- **Reasoning frames** group related records into coherent units under a
+  byte or token budget. A descriptor identifies detail that can be loaded on demand.
+  The runtime retains the descriptor and revision. [Page loading](developer-guide.md#4a-compile-and-page-coherent-reasoning-memory)
+  checks the version and visibility again.
+- **Cognitive workspaces** start with a canonical interaction, protect the
+  reply chain and linked thread context, then add permitted context within
+  the remaining budget. An interaction projection can rebuild an ordered
+  transcript independently of ranking.
+
+For `skill_discovery`, the packet request supports matching each cue against
+skill content, penalizing applicability exclusions and following typed skill
+relationships. Payload filters can constrain the initial candidates or the
+final results after graph activation.
+
+`operational_recall` uses active memory. `deliberation` adds proposals and
+requires conflicts and counterevidence. `historical_review` admits earlier
+lifecycle states subject to access rules. For protected transitions, the
+[governance service](../src/amos/governance_service.py) checks the authenticated
+identity, adjudication, standing and required evidence. Clients own external
+permissions, scheduling, side effects and approval decisions.
+
+## Maintaining a changing store
+
+The [scheduled policy](../src/amos/policy_service.py) evaluates due work,
+including reference repair, deterministic distillation, the Semantic Maintenance
+Processor, stewardship, decay, storage cleanup and index refresh. Domain
+processors receive bounded evidence and return proposals. Policy gates decide
+which low-risk changes may commit and which require review.
+
+With [continuous workers](operations.md#choose-a-server-profile), three
+connections independently publish the search model, compact the journal and
+reduce stored retry responses. These workers still share SQLite's single writer
+with foreground requests. They can reduce the time maintenance waits for a
+policy pass. A long transaction can still delay unrelated requests.
+
+### Search freshness
+
+Atom mutations update lexical rows transactionally. The
+[index service](../src/amos/index_service.py) captures term counts and document
+frequencies at one text revision and computes the latent projection from those
+inputs. At publication it rechecks the previous model, changes to indexed terms,
+visibility and applicable worker policy. An unrelated journal event need not
+invalidate that work.
+
+When inputs advance in a supported way, AMOS can publish a complete model for
+the earlier captured revision and report it as stale. The online path also
+accounts for terms removed by successful head replacements. It never combines
+older vectors with newer counts. An unsafe change discards the candidate and
+keeps the last usable model. Check pending inputs and freshness alongside
+worker completions.
+
+### Journal storage
+
+AMOS appends live events and later moves a verified prefix into compressed
+segments. A snapshot represents replay state through a specific event and
+checksum. The [v2 codec](../src/amos/journal_chunks.py) stores manifests and
+content-addressed chunks. Publication pins referenced chunks, checks the
+selected range and updates the archive and live tail atomically. Unreferenced
+chunks can be collected after publication.
+
+The continuous journal worker can extend eligible snapshots with changes.
+Partitioning seals the changing suffix after 16 steps or a 1 MiB target,
+allowing later snapshots to share sealed data. Deletions, unsupported edits
+and manifest limits can still require a full rebuild. The codec stays the same
+across both paths. [Verification and recovery](operations.md#verify-and-recover)
+describe what can still be checked after payload retention expires.

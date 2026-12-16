@@ -2,7 +2,9 @@
 
 December 14, 2026 · Local `codex/amos-10x` checkouts
 
-**Keep the Jev project directory opt-in.** For projects with 1,024 completed task/run pairs, warm load-and-save p95 fell from 123–126 ms to 9–10 ms. The [promotion criteria](amos-next-performance-plan.md) still require lower latency, bounded queues and longer matched runs. These measurements use disposable projects on a shared host. The [AMOS journal upgrade](../README.md#upgrade-and-verify-the-journal) is independent of the Jev directory layout.
+> **Historical trial.** The reported launch settings applied to this experiment. See [compact project compatibility](architecture.md#compact-projects-are-a-client-format) for current readers.
+
+**This trial used an opt-in Jev directory.** For projects with 1,024 completed task/run pairs, warm load-and-save p95 fell from 123–126 ms to 9–10 ms. The [promotion criteria](amos-next-performance-plan.md) still require lower latency, bounded queues and longer matched runs. These measurements use disposable projects on a shared host. The [AMOS journal upgrade](../README.md#upgrade-and-verify-the-journal) is independent of the Jev directory layout.
 
 ## Why the size of a project mattered
 
@@ -52,15 +54,15 @@ At 20/s, exact-read p95 dropped from 107.92 to 5.12 ms and the process used 12.4
 
 At 100/s the previous branch stopped accepting new calls after three consecutive backlog samples. Its rate includes draining accepted calls. The final runs completed the full one-minute schedule. They verified 5,000 committed writes and 1,000 feedback reads apiece, with zero invalid commits, missing receipts or maintenance errors. All runs passed journal-chain and replay checks on reopen. Across the final runs, sampled model age peaked at 13 seconds and eligible journal age at four seconds.
 
-**Hold promotion.** The 100/s tests exceeded the four-client queue limit. The 20/s test is short and each class has 300 observations. Every class at 20/s still misses its illustrative p95 budget, including 3.242 ms for a project save. The new workload has no hour-long matched qualification or next scheduled policy-pass check. The comparison tool now rejects mismatched completed-task counts.
+**The trial fell short of the release criteria.** The 100/s tests exceeded the four-client queue limit. The 20/s test is short and each class has 300 observations. Every class at 20/s still misses its illustrative p95 budget, including 3.242 ms for a project save. The new workload has no hour-long matched qualification or next scheduled policy-pass check. The comparison tool now rejects mismatched completed-task counts.
 
 The next target is the number of reads and writer transactions per operation append. At 20/s the mixed save path used seven HTTP requests at p95 compared with two in the warm size probe. At 100/s under contention the p95 writer wait was 12.67 ms and feedback cost 13.49 ms. In the separate 100/s repeat, writer wait fell to 1.87 ms while save p95 still reached 45.01 ms. Stage percentiles are measured separately and cannot be added. Any attempt to combine reads should preserve the access check and feedback receipt for every record.
 
 ## Safety, rollout and reproduction
 
-- Use the paired readers before writing compact heads. The Jev option is `AmosClient(compact_project_work=True)`. It implies bundled receipts. Compact operation history is separately configurable. AMOS must advertise prior-read guards, transaction captures and verified evidence. Without that support a save uses inline maps. The new setting defaults to off.
+- Use the paired readers before writing compact heads. The Jev option is `AmosClient(compact_project_work=True)`. It implies bundled receipts. Compact operation history is separately configurable. AMOS must advertise prior-read guards, transaction captures and verified evidence. Without that support a save uses inline maps. The client constructor defaults to off. A host can enable compact writes in its launch configuration.
 - Jev presents full work and run maps. Raw AMOS atoms contain `execution_directory` in place of the two maps. Exact operational access should go through the paired reader. Project objectives remained searchable in the scope test. Removing reference text from the active search document can change ranking. Generic recall parity covers 20 cases and 22 pages.
-- For rollback, disable compact writes on all writers, republish affected heads through the compatible Jev adapter, and verify the complete inline maps before switching readers. Historical compact versions always need a compatible reader. Keep the referenced evidence with the database. No production head was converted.
+- For rollback, disable compact writes on all writers, republish affected heads through the compatible Jev adapter, and verify the complete inline maps before switching readers. Historical compact versions always need a compatible reader. Keep the referenced evidence with the database. No production head was converted during this trial.
 - The final regression checks covered 452 AMOS tests and 1,367 selected Jev tests. A separate disposable Jev archive at `e419a4f` passed 1,411 tests with the first change and 189 focused tests with the final catalog change.
 - The tests cover altered and missing data, foreign scope and owner, response loss, stale writers, lease changes, confirmed actions, reopened tasks, plan and execution-cycle changes, replacement bases, deletion, historical recovery after journal compaction and database backup. A separate seeded check reconstructed 600 revisions in reverse order including switches to inline format.
 - AMOS and Jev use the local `codex/amos-10x` branches. Candidate runtime commits are `617ea18` and `558480c`. The prior runtime uses `cdc8775` and `f0e58ba`. The intermediate mixed runs used `617ea18` and `86c495a` before batching cold catalog reads.

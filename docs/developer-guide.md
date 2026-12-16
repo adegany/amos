@@ -1,17 +1,43 @@
-# Amos Developer Guide
+# AMOS developer guide
 
-This guide shows how to integrate Amos as a practical memory service for an
-agent or multi-agent system.
+Use the HTTP API for a shared store or the [Python service](../src/amos/service.py)
+for a single embedded owner. See [architecture](architecture.md) for how data
+moves through the service and [operations](operations.md) for worker settings,
+journal upgrades and recovery.
 
 For a runnable first integration, try remembering a user's time format or reusing a successful import setting. Both examples show the application's output before and after a service restart. [Usage examples](../usage_examples/README.md)
 
-## 1. Run Amos As A Service
+## 1. Run AMOS as a service
 
-For v1, use one Amos HTTP service with a service-owned SQLite database:
+This embedded example creates an isolated store, retries a write with the
+same key, then reopens the file to check recall. Run it from the repository root.
 
-```bash
-PYTHONPATH=src python -m amos.cli --db /var/lib/amos/amos.sqlite3 serve --host 127.0.0.1 --port 8765
+```sh
+PYTHONPATH=src python3 - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from amos import Amos
+
+with TemporaryDirectory() as directory:
+    db = Path(directory) / "memory.sqlite3"
+    atom = {"type": "belief", "payload": {"claim": "Harbor orders use tab delimiters."}}
+    with closing(Amos(db)) as memory:
+        first = memory.commit_atom(atom, idempotency_key="format-1")
+        retry = memory.commit_atom(atom, idempotency_key="format-1")
+        assert retry["event"]["event_id"] == first["event"]["event_id"]
+    with closing(Amos(db)) as memory:
+        packet = memory.retrieve_packet(cues=["Harbor orders"], run_policy=False)
+        assert first["atom"]["id"] in {item["atom_ref"] for item in packet["items"]}
+        print(memory.verify_integrity()["replay"]["status"])
+PY
 ```
+
+For several clients, start one [HTTP service](operations.md#choose-a-server-profile).
+Keep the service inside a trusted boundary. The runtime supplies the actor,
+requester, processor and scope for ordinary calls. Governance bearer principals
+authenticate protected actions. Bind model-selected handles to the original
+IDs and revisions in trusted host code before submitting a request.
 
 Agents should call the HTTP API instead of opening the SQLite database directly.
 The service owns validation, journal writes, packet cache invalidation,
@@ -40,12 +66,40 @@ When the worker's latest result includes storage cleanup, inspect
 `deleted_atom_count`, `physically_purged_atom_count`, `reference_protection`,
 and `atom_scan`.
 
+### Request budgets and exact reads
+
+The normal service pool has four connections. Heavy requests such as packet
+retrieval, frame compilation and page loading acquire one of two slots before
+borrowing a connection. `X-AMOS-Request-Class: interactive` requests priority
+with a bounded burst of four while standard requests wait. SQLite writes still
+join one FIFO queue. The adapter caps request bodies at 32 MiB and responses
+at 64 MiB. Use small batches and bound both request and response size.
+
+| Exact read | When to use it |
+| --- | --- |
+| `POST /v1/atoms:get` | One known atom with a feedback-capable packet. |
+| `POST /v1/memory-heads:get` | Current head reference and version for a series. |
+| `POST /v1/canonical-records:batch-get` | Up to 2,048 explicit atom IDs and 1,024 heads in one snapshot. Match visible records in `items_by_id`. |
+| `POST /v1/evidence:get` or `POST /v1/evidence:batch-get` | Resolve source references. The batch accepts up to 128 evidence IDs. |
+
+Both batch paths apply a 16 MiB budget to multi-record results.
+Split the request on HTTP 413
+`batch_too_large`. Separate batches can see different revisions. Retain explicit
+versions when consistency matters.
+
+For a display-only read, the two batch endpoints, `/v1/evidence:get` and
+`/v1/memory-heads:get` accept `X-AMOS-Read-Purpose: observation`. They share
+one reserved connection, enforce access checks and skip feedback retention.
+Expect `observation_only: true` and `read_effects_recorded: false`. Use
+ordinary reads for later feedback or a guarded save.
+
 ### Handle transient service failures
 
 An HTTP 503 with `retryable: true` can indicate service shutdown, temporary
 SQLite contention, or a deadline. The default request deadline is 30 seconds.
 Clients can send an absolute Unix deadline in milliseconds with
-`X-Request-Deadline-Epoch-Ms`.
+`X-Request-Deadline-Epoch-Ms`. The adapter caps the supplied deadline at
+600 seconds from receipt.
 
 ```http
 HTTP/1.1 503 Service Unavailable
@@ -66,17 +120,20 @@ HTTP/1.1 503 Service Unavailable
 admission timeout. `request_deadline_exhausted` indicates an expired deadline
 before dispatch or during deadline-aware work. Retry transient failures within
 the operation's time budget using exponential backoff with jitter. Honor
-`retry_after_ms` when present and set a fresh deadline for each attempt.
+`retry_after_ms` when present. Give each attempt only the time left in the
+original operation budget.
 
 For write retries, use an endpoint that supports idempotency and reuse the
 same actor, `idempotency_key`, and payload on every attempt. Handle schema,
 authorization, expected-version, and idempotency errors according to the
-returned error before attempting the operation again.
+returned error before attempting the operation again. A timeout or
+`response_too_large` can leave the outcome unknown after a commit. Reconcile
+the key before constructing a new operation.
 
-## 2. Store Typed Memory, Not Prompt Text
+## 2. Store typed memory
 
-Commit canonical memory as typed atoms. Keep English summaries as generated
-views, not as the main source of truth.
+Give a record a type, a scope and a payload that captures what happened.
+This example records an outcome for one training run.
 
 ```http
 POST /v1/atoms:commit
@@ -107,44 +164,114 @@ POST /v1/atoms:commit
 Use stable idempotency keys for retried writes. Use `scope` to isolate projects,
 missions, tenants, runs, or agents.
 
+### Atomic writes and retries
+
+Use `POST /v1/memory-transactions:commit` when evidence, atoms, relationships
+and head changes must succeed together. On a fresh example store, the
+following request creates the first revision of a project. Send it to the
+[local server](../README.md#serve-the-v1-http-api).
+
+```sh
+curl -fsS http://127.0.0.1:8765/v1/memory-transactions:commit \
+  -H 'Content-Type: application/json' -d '{
+    "profile":"amos.memory-transaction.v1",
+    "actor":"worker","idempotency_key":"harbor:1",
+    "scope":{"project":"harbor"},
+    "atoms":[{"type":"goal","id":"harbor-v1","payload":{
+      "project_ref":"harbor","objective":"Review imports","revision":1
+    }}],
+    "head_updates":[{"series_kind":"project_work","series_id":"harbor",
+      "new_head_ref":"harbor-v1","expected_head_ref":null,"expected_head_version":0}]
+  }'
+```
+
+Repeat the identical request to recover the same commit. Compare
+`event.event_id` on ordinary replies. Supply `receipt_source_type` with
+a keyed transaction to store a receipt and return a compact summary with
+top-level `event_id` and `receipt_id`. The latter identifies the receipt
+evidence. For a new revision, read the exact head and its payload in one call.
+
+```sh
+curl -fsS http://127.0.0.1:8765/v1/canonical-records:batch-get \
+  -H 'Content-Type: application/json' -d '{
+    "scope":{"project":"harbor"},"requester":"worker","target_processor":"planner",
+    "heads":[{"series_kind":"project_work","series_id":"harbor"}],"payload_only":true
+  }'
+```
+
+Use the returned reference and version as the next expected pair. Assign a
+new successor ID and operation key. On `409 compare_and_swap_conflict`,
+reload and reassess the intended update. Reusing a key with a different
+mutation is an idempotency error.
+
+**Guarded project updates.** For generated clients, check the
+[static schema limits](v1-local-contract.md#11-authoritative-schema-format).
+Inspect capability fields on a normal
+`payload_only` batch that requests heads. A missing field means that the
+optimization is unavailable.
+
+- `supports_prior_read` permits a `prior_read` guard on one existing
+  `project_work` head. Supply `target_processor` and the lower-case SHA-256
+  `payload_digest` of the exact prior payload using [AMOS canonical JSON](../src/amos/schemas.py).
+  Reuse the stored representation before expanding any client-side references.
+- With `--transaction-captures` the server also advertises
+  `supports_transaction_capture` and `supports_verified_evidence`. A bundled
+  `transaction_capture` needs the guard, a `receipt_source_type` and a successor
+  citing the capture's evidence ID. Freeze the capture timestamp and source key
+  across retries.
+- For new immutable evidence pages, `verify_new_evidence: true` requires a
+  transaction capture and actor-only evidence records. AMOS recomputes their
+  identities and rejects collisions. The [executable transaction examples](../tests/test_transaction_capture.py)
+  include the exact capture format, optional `provenance_read` and rollback cases.
+
+A compatible client can fall back to separate reads and ordinary writes for
+new operations. If the first response was lost, preserve the original request
+until reconciled. Read [compact projects](architecture.md#compact-projects-are-a-client-format)
+before enabling a client layout that requires historical readers.
+
 ### Preserve interaction continuity in one canonical stream
 
 Append each visible or authorized private interaction with
 `POST /v1/memory-transactions:commit`. A transaction containing an
-`interaction_event` must include one matching `interaction_stream` head update:
+`interaction_event` must include one matching `interaction_stream` head update.
+This example starts a new conversation.
 
 ```json
 {
   "profile": "amos.memory-transaction.v1",
   "scope": {"tenant": "example", "conversation": "main"},
   "actor": "service:interaction-gateway",
-  "idempotency_key": "interaction:message-42",
+  "idempotency_key": "interaction:message-1",
   "atoms": [{
-    "id": "interaction:message-42",
+    "id": "interaction:message-1",
     "type": "interaction_event",
     "payload": {
       "profile": "amos.interaction-event.v1",
       "conversation_id": "main",
-      "sequence": 42,
+      "sequence": 1,
       "actor_ref": "participant:human",
       "role": "human",
-      "content": "Continue the earlier discussion.",
+      "content": "Review the Harbor import.",
       "occurred_at": "2026-07-29T12:00:00Z",
-      "in_reply_to": "interaction:message-41",
+      "in_reply_to": null,
       "visibility": "shared",
-      "source_ref": "evidence:message-42",
+      "source_ref": "evidence:message-1",
       "thread_refs": []
     }
   }],
   "head_updates": [{
     "series_kind": "interaction_stream",
     "series_id": "main",
-    "expected_head_ref": "interaction:message-41",
-    "expected_head_version": 41,
-    "new_head_ref": "interaction:message-42"
+    "expected_head_ref": null,
+    "expected_head_version": 0,
+    "new_head_ref": "interaction:message-1"
   }]
 }
 ```
+
+For subsequent events, increment the sequence and supply the current
+reference in both `in_reply_to` and `expected_head_ref`. Use the current
+version as `expected_head_version`.
 
 Read the current reference and version with `POST /v1/memory-heads:get`.
 When a processor needs explicitly named historical revisions, use `POST
@@ -157,9 +284,9 @@ an auditor needs the transaction boundary rather than record content. The
 bounded response verifies the journal checksum and lists visible atom types,
 profiles, receipts, and head updates. `complete_visibility: false` means the
 caller must not infer absence from the filtered projection.
-Treat HTTP 409 as a stale append: refresh the head and rebuild a new
-transaction, unless replaying the exact idempotent request. Interaction events
-remain immutable and active; advancing the stream does not supersede history.
+For a stale stream append, refresh the head and build the next operation
+from the new sequence. For an unknown outcome, retry the original request
+first. Interaction events remain immutable and active when the stream advances.
 
 Compile a bounded reasoner view with
 `POST /v1/cognitive-workspaces:compile`. Rebuild a disposable transcript with
@@ -190,7 +317,7 @@ records pass ordinary scope and access checks. Use this only to rebuild a
 client's disposable typed projections from canonical graph lineage. The API
 does not infer which links or record types matter to the application.
 
-## 3. Capture Evidence Before Conclusions
+## 3. Capture evidence before conclusions
 
 When possible, capture source events and evidence records before committing
 derived beliefs or procedures:
@@ -204,7 +331,14 @@ POST /v1/atoms:commit
 This keeps later explanations auditable. Atoms should cite `evidence_refs` when
 the caller has evidence IDs available.
 
-## 3a. Adopt Proposals Through Self-Ratification
+For a small acknowledgement of `POST /v1/events:capture`, send
+`X-AMOS-Capture-Receipt: amos.capture-receipt.v1`. The receipt includes the
+event ID, checksum, revision and `evidence.evidence_id`. Omitting the header
+requests the full reply. Changing response format on an identical keyed retry
+resolves the original capture. A late request for the full event may return
+`storage_compacted: true` once the original body has expired.
+
+## 3a. Adopt proposals through self-ratification
 
 Do not turn an external answer, another LLM's judgment, or an operator approval
 into the authority for an identity's belief or policy. Store those contributions
@@ -282,7 +416,7 @@ require `constitutional_amendment`; entrenched records also require
 rewritten or deleted; it can only enter an explicitly permitted,
 diachronically confirmed `successor_creation`.
 
-## 4. Retrieve Packets For The Current Role
+## 4. Retrieve packets for the current role
 
 Agents should not fetch one generic memory blob and paste it into every prompt.
 Retrieve a bounded packet for the current role, task, and scope:
@@ -325,7 +459,7 @@ conflict inclusion and counterevidence. Use `historical_review` for archived,
 superseded, rejected, and proposed history. Never use either as an operational
 premise set without applying the returned conclusion-standing classifications.
 
-## 4a. Compile And Page Coherent Reasoning Memory
+## 4a. Compile and page coherent reasoning memory
 
 Use a reasoning frame when the task depends on history, governing decisions,
 commitments, conflicts, or how the current state arose:
@@ -411,7 +545,8 @@ runtime-owned: do not copy them from model-authored arguments or prose. AMOS
 excludes atoms whose envelope scope or payload explicitly names a different
 human, project, or thread, while retaining untagged/global memories. It binds
 the normalized semantic scope into the descriptor digest and applies semantic,
-scope, and access checks again while loading. An exact revision mismatch is a JSON `409` with
+scope, and access checks again while loading. By default, a revision mismatch
+returns HTTP 409 with
 `code: "stale_revision"`, both revisions, and `retryable: false`; discard the
 active frame and compile a new one. Do not silently append a page from a changed
 graph.
@@ -420,29 +555,33 @@ Clients can opt into scoped discovery with `task_context.require_scoped_seeds`
 and a trusted project, conversation, or `initiative_id`. For initiatives, bind
 the identifier to the adopted goal series. Exact `scoped_atom_refs` are
 checked for membership, lifecycle and read access. Missing references and
-truncated candidate searches appear in `unknowns`. Authorized related
-counterevidence can accompany a scoped seed. Scoped evidence requests and
-exact lookups visit contradiction, correction and supersession links before
-other mandatory relationships within the graph work limit. A truncated
-neighborhood still appears in `unknowns`. Scoped traversal reserves its resident
-slots for active links whose endpoints pass the existing access and scope checks.
+truncated candidate searches appear in `unknowns`. For the scoped counterevidence experiment, set
+`AMOS_SCOPED_RETRIEVAL_CANARY_PERCENT` on the server to an integer from
+0 to 100. The default is 0. The server selects a stable cohort by initiative ID.
+Eligibility also requires scoped seeds and either `scoped_atom_refs` or
+`seed_purpose: "supporting_observations"`. The traversal prioritizes
+contradictions, corrections and supersession links within the graph budget.
+Access and scope checks still apply, and truncation appears in `unknowns`.
 See the [independent scoped retrieval review](scoped-counterevidence-review-20261211.md).
 When seeking external evidence,
 `seed_purpose="supporting_observations"` leaves a lone goal available as a
 page and reports `initiative_context_only`. The consumer can read the mandate
 without treating it as an observation.
 
-Clients that reselect a stale page can request `bind_page_sources=true`.
-The returned source revision digest binds the unit's member versions, edges
-and semantic scope. Compare it with the new descriptor alongside the original
-unit, focus, scope and relationships before reading at the newer revision.
+**When only evidence was appended**, a client may request
+`task_context.bind_page_sources: true` at compile time and
+`allow_evidence_advance: true` at page load. AMOS requires a source revision
+digest and a complete live chain of at most 64 intervening events, all
+`evidence_captured`. It checks the descriptor and visibility again. Use the
+returned revision for the page. For a missing proof, changed graph or longer
+gap, recompile after `stale_revision`. Never rewrite a descriptor's revision.
 
 Packet retrieval and demand-paged reasoning are independent caller-selected
 interfaces. Maintaining a cycle-wide working-memory budget and replacing
 summaries with loaded detail are client-runtime responsibilities. AMOS exposes
 both transport paths but does not switch application modes.
 
-## 5. Use Attention Deliberately
+## 5. Use attention deliberately
 
 Good attention contexts are compact and operational:
 
@@ -457,7 +596,7 @@ Use low novelty for conservative execution, moderate novelty for review, and
 higher novelty for exploration or route selection. Do not use novelty to bypass
 known constraints.
 
-## 6. Put Packets Into Prompts Transparently
+## 6. Put packets into prompts transparently
 
 Give the model the memory content it needs with request-local handles. In
 trusted runtime state, bind each handle to the exact AMOS reference and its
@@ -475,7 +614,7 @@ Include relevant conflicts, omissions, and attention details in the model
 view. Keep the full packet in telemetry so operators can audit what was
 available to the model.
 
-## 7. Report Retrieval Outcomes
+## 7. Report retrieval outcomes
 
 Have the model cite the handles that materially shaped its answer. Resolve
 those handles against the retained response before sending the corresponding
@@ -525,7 +664,13 @@ field selection, explanation, or safety check. Use correction or failed labels
 when the retrieved memory contributed to a bad answer, was stale, was
 mis-scoped, or was contradicted by later evidence.
 
-## 8. Let Amos Maintain Memory
+## 8. Let AMOS maintain memory
+
+The [server profiles](operations.md#choose-a-server-profile) explain scheduled
+and continuous maintenance. Inspect `GET /v1/memory-policy` for the effective
+settings. `GET /v1/maintenance-leases` shows temporary deferrals. A foreground
+recovery operation can acquire, renew and release a bounded maintenance lease.
+A lease defers new maintenance work and does not fence ordinary writers.
 
 In HTTP service mode, packet retrieval queues background memory policy work and
 returns a packet without running policy inline. Direct in-process callers can
@@ -556,6 +701,12 @@ reconstruction, excluding pruning and vector/metadata writes. A missing lexical
 index metadata record, an explicit `IndexMaintainer.rebuild()`, or a forced
 policy pass requests full text-index reconstruction. Policy-driven index work
 requires both `maintenance.enabled` and `maintenance.rebuild_indexes` to be enabled.
+
+With continuous workers enabled, a routine policy pass can report
+`results.text_repair` while the model worker handles publication independently.
+The worker can publish a coherent earlier generation during sustained appends.
+Check [model freshness](architecture.md#search-freshness) and monitor
+`vector_model.pending_term_changes`.
 
 If `storage_cleanup.remove_stale_from_hot_index` or `storage_cleanup.enabled`
 is changed to `false`, the next due index phase restores missing rows for
@@ -597,8 +748,42 @@ service-owned decay and storage cleanup, an empty maintenance scope means
 whole-store maintenance; provide an explicit scope only when an operator wants to
 limit cleanup to one tenant, project, run, or agent slice.
 
-Client-specific cleanup and learning belongs in client processor packs, not in
-AMOS core. A domain processor receives a bounded evidence window and returns
+### Producer metadata and processor packs
+
+Use `payload.semantic_facets` to record structured observations and
+`payload.graph_relations` for explicit links. A producer can supply both
+without loading a custom processor. For example, the following atom assumes
+the cited predecessor already exists in the same scope.
+
+```json
+{
+  "id": "observation-2",
+  "type": "semantic",
+  "payload": {
+    "summary": "A second import using tabs succeeded.",
+    "semantic_facets": [{
+      "subject": "Harbor feed",
+      "intent": "import orders",
+      "outcome": "accepted",
+      "outcome_direction": "positive",
+      "time_index": 2
+    }],
+    "graph_relations": [{
+      "source_ref": "$self",
+      "target_ref": "observation-1",
+      "relation": "rel:derived_from"
+    }]
+  }
+}
+```
+
+Only active endpoints can produce an active edge. Higher-risk proposals
+remain subject to review. For custom interpretation, load a trusted processor
+with the global `--maintenance-processor package.module:factory` option before
+the CLI subcommand. Inspect `GET /v1/maintenance-processors` for the registry
+and see the [processor examples](../tests/test_processor_packs.py).
+
+A domain processor receives a bounded evidence window and returns
 side-effect-free maintenance proposals. AMOS applies policy gates, commits
 low-risk derived atoms and explicit active-endpoint edges, journals the mutation,
 and defers ambiguous or high-risk work for review. A processor can implement
@@ -629,7 +814,7 @@ producer. Health diagnostics expose component structure, type/relation mix,
 hub concentration, edge confidence/provenance, unresolved refs, proposal
 backlog quality, and recent processor effectiveness.
 
-## 9. Model Durable Agent Identity Separately From Processors
+## 9. Model durable agent identity separately from processors
 
 For multi-agent systems, store each durable agent's self-model, capabilities,
 limitations, procedures, commitments, and runtime state as Amos atoms. Do not
@@ -689,7 +874,7 @@ limitation atoms with source counts, recent source refs, control or task family,
 and reuse guidance over many raw action logs. The agent prompt should see the
 lesson; telemetry should retain the raw packet and evidence for audit.
 
-## 10. Keep Prompt Context Operational
+## 10. Keep prompt context operational
 
 AMOS packets are context inputs, not a license to fill a prompt with every
 available memory. A good integration renders:
@@ -703,7 +888,7 @@ available memory. A good integration renders:
 - Request-local citation handles and a rule for when to cite an item or explain
   why it was unused.
 
-## 11. Integration Lessons
+## 11. Integration lessons
 
 - Run one logical Amos instance per coordinated agent system.
 - Give each durable agent a stable `agent_id`; give transient reasoner, planner,
@@ -722,11 +907,12 @@ available memory. A good integration renders:
 - Keep generated prompt digests compact and role-specific.
 - Treat memory retrieval as advisory. Application schemas, permissions,
   guardrails, and control registries remain hard authority.
-- Persist rendered prompt packets and retrieval outcomes for later audit.
+- Record the permitted provenance and retrieval outcomes needed for audit.
 
-## 12. Production Checklist
+## 12. Production checklist
 
-- Run one shared Amos service per coordinated agent system.
+- Run one owner per database. Confirm the [server profile](operations.md#choose-a-server-profile) and expected client capabilities after a restart.
+- Rehearse [backup, upgrade and verification](operations.md#upgrade-an-existing-journal) on a copy before converting a legacy store.
 - Keep direct database access out of agents.
 - Use stable scopes and idempotency keys.
 - Capture evidence and cite it from derived atoms.
@@ -737,16 +923,10 @@ available memory. A good integration renders:
   AMOS as an append-only logging sink.
 - Use `GET /v1/ready` for probes and monitor memory health, capacity, worker
   status, and journal verification during operation.
-- Keep packet payloads in telemetry for audit and debugging.
+- Retain the references needed for audit under the same access and retention rules as the source data.
 - Keep model and provider metadata out of the durable self-model, and route all
   model-derived memory changes through evidence-linked proposal review.
 
-For small deployments, the HTTP service plus SQLite is the intended v1 starting
-point. The stdlib HTTP adapter serves revision-pinned reads through isolated WAL
-connections and uses database-scoped FIFO admission only for SQLite write
-transactions. Cleanup and index refresh yield between bounded batches; LSA
-computation, decay preparation, and steward analysis are read-side work with
-revision revalidation at publish. HTTP reads schedule due policy work on the
-background maintenance lane. Monitor the `concurrency.writer_admission` health
-field for queued lanes. Postgres and external vector integration remain roadmap
-items for multi-process or larger write-heavy deployments.
+See [monitoring and recovery](operations.md) for pressure, queue and worker
+diagnostics. Use [workload-specific measurements](v1-verification.md#performance-evidence)
+when sizing the service.

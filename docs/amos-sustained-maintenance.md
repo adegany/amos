@@ -1,6 +1,8 @@
 # Sustained writes, model publication and journal maintenance
 
-14 December 2026 · Local `codex/amos-10x` branches · **Hold promotion**
+14 December 2026 · Local `codex/amos-10x` branches
+
+> **Historical trial.** Later builds added bounded policy work and journal partitioning. See [server profiles](operations.md#choose-a-server-profile).
 
 Continuous maintenance closed the backlog in the 60/s repeat. It also kept publishing during the failed 100/s large-data soak. The price was higher caller latency, and the soak stopped early. There is still no qualifying control rate or evidence for a 10× release.
 

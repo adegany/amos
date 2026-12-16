@@ -3,8 +3,9 @@
 **Status:** Verified implementation contract for the checked-in single-process
 SQLite service profile.
 
-This document contains implementation-specific defaults, artifacts, and
-acceptance evidence. The longer-term architecture remains in
+The [runtime architecture](architecture.md) traces a request and the
+[operations guide](operations.md) covers launch profiles and upgrades.
+This document specifies defaults, API behavior and acceptance evidence. The longer-term architecture remains in
 [`design-spec.md`](design-spec.md); planned work remains in
 [`roadmap.md`](roadmap.md). Statements here use these status terms:
 
@@ -48,9 +49,18 @@ loading a third-party JSON Schema evaluator. Contract tests cover required
 fields, property types, enum constraints, envelope separation, and canonical
 score bounds. Changes to either representation must update those parity tests.
 
+The static schema files do not describe every optional HTTP input. In
+particular, [the transaction schema](../schemas/memory_transaction.schema.json)
+omits `transaction_capture`, `verify_new_evidence` and `provenance_read`.
+[The page request schema](../schemas/memory_page_request.schema.json) omits
+`allow_evidence_advance`. Both reject undeclared fields during strict schema
+validation. The running service accepts these extensions under the conditions
+below. A schema-only client should use ordinary transactions and exact page
+revisions until it supports the extensions.
+
 ### 1.2 Storage backend
 
-V1 storage target:
+V1-local storage layout
 
 ```text
 service boundary:
@@ -64,10 +74,12 @@ canonical graph:
   normalized relational columns + JSON payloads
 
 event journal:
-  SQLite append-only event_journal table
+  logical append-only sequence across amos_event_journal, retained segments
+  and compact receipts for pruned ranges
 
-evidence archive:
-  filesystem or object storage referenced by EvidenceRecord.source_ref
+evidence:
+  amos_evidence stores captured records in SQLite
+  external objects identified by source_ref remain under host control
 
 derived vector index:
   replaceable derived lexical and LSA indexes; v1 does not require a bundled
@@ -77,7 +89,8 @@ packet cache:
   SQLite table keyed by graph_version and request signature
 ```
 
-The first implementation must keep vector indexes, packet caches, generated summaries, and telemetry rollups rebuildable from canonical records and retained evidence.
+Derived indexes and response caches are disposable. Retain canonical records,
+evidence and required audit data according to the applicable lifecycle policy.
 
 V1-local SQLite service profile:
 
@@ -94,8 +107,8 @@ canonical write profile:
   maintenance reacquires admission for every bounded batch so queued foreground
   writes can run between batches
   batch atom commits preflight duplicate ids before writing
-  batch atom commits accept one operation-level idempotency key and replay the
-  original all-or-nothing response without duplicating atoms or journal events
+  keyed batch retries resolve the original all-or-nothing operation without
+  duplicating atoms or journal events. Compaction can shorten old replies
   atom rows, edge rows, and journal entries commit atomically
   packet cache lookup is graph-version keyed; each ordinary successful mutation
   batch physically retires at most 128 stale rows while feedback receipts remain
@@ -125,7 +138,7 @@ disposable `amos_token_latent_vectors` table stores the latest maintenance-built
 token -> latent vector projection. All of this is rebuildable from canonical
 atom payloads and must not become the canonical source of memory truth.
 
-Postgres is a future TODO for scale-out deployments that need multiple API
+PostgreSQL remains a proposed backend for deployments that need multiple API
 instances, independent writer processes, database-managed role separation,
 replication, point-in-time recovery, JSONB/GIN indexing, or stronger operational
 tooling. Postgres migration artifacts may be kept as a target contract, but
@@ -148,9 +161,18 @@ in-process or service-coordinated workers for derived indexes and packet cache r
 
 Multiple API instances, direct multi-process writers, read replicas, cluster
 consensus, multi-primary writes, and cross-region active-active replication are
-post-v1 concerns. A v1 deployment should share AMOS by routing clients through
-the API service rather than by allowing several processes to write to the same
-SQLite file independently.
+post-v1 concerns. Route all clients of a shared file through the owner.
+
+The HTTP adapter admits up to 64 connections, with a separate pool of four
+normal request services. Two heavy slots bound expensive reads before they
+borrow from this pool. A fifth service is reserved for supported observation
+reads. Readiness, diagnostics and policy execution use separate connections.
+Interactive admission allows a burst of four before a waiting standard
+request. Duplicate packet requests can wait on an in-flight retrieval before
+taking a slot. Request priority does not change SQLite writer ordering.
+
+Default deadlines, exact-read limits and retry behavior are listed in the
+[developer guide](developer-guide.md#request-budgets-and-exact-reads).
 
 ### 1.4 Initial ontology governance
 
@@ -397,10 +419,11 @@ user_pinned:
 
 ### 1.8 Backup and deletion default
 
-**Status: Partial.** V1-local implements logical atom deletion, tombstones,
-edge suppression, hot-index cleanup, and packet-cache invalidation. It reports
-residual-retention policy but does not own an evidence object store, canonical
-snapshots, encryption keys, or offline backups.
+**Partial.** V1-local implements logical deletion, tombstones, edge
+suppression, hot-index cleanup, packet-cache invalidation and policy-driven
+physical removal of eligible rows. AMOS owns the replay snapshots in SQLite.
+External evidence objects, independent backups, key management and their
+retention policies remain deployment responsibilities.
 
 Deployments integrating those external stores must provide this policy:
 
@@ -428,11 +451,30 @@ deleted memories without replaying deletion events.
 
 ### 1.9 Journal rollup format
 
-**Status: Implemented.** V1-local verifies an exact live journal prefix before
-publishing a compressed canonical replay-state snapshot and compressed event
-segment in one maintenance transaction. Replay then uses the latest snapshot
-plus the live tail. A bounded number of recent segments retain full event
-bodies; older bodies are zeroed after compact receipts are durable.
+**Implemented.** All new compactions use `amos-chunks-v2`, independent of
+the HTTP API version and worker settings. The reader also accepts retained
+`zlib-json-v1` payloads. The offline [upgrade command](operations.md#upgrade-an-existing-journal)
+converts retained segments and snapshots atomically. Pruned bodies remain
+absent. Older v1-only readers cannot read v2 data.
+
+The [store](../src/amos/store.py) verifies a live prefix before publishing
+the compressed event segment and corresponding replay state. The
+[codec](../src/amos/journal_chunks.py) stages chunks by digest. Publication
+rechecks the prefix, pins the manifests' chunks, retires covered live events
+and replaces old full bodies with compact receipts in one transaction.
+Readers replay from the latest snapshot through the remaining live events.
+
+With ordinary defaults, the segment minimum is 128 events beyond a retained
+tail of 128. The pressure minimum is 64. Selection targets at most 512 events
+and 67,108,864 bytes per segment. A single large event may occupy a segment
+on its own, subject to codec limits. Automatic policy retains at least two
+snapshots once available. The store keeps at least one intervening full
+segment per adjacent retained snapshot pair.
+
+The continuous journal worker can extend eligible snapshots and, with
+`--partition-journal`, seal groups of changes. Full reconstruction remains
+available for edits that cannot extend a snapshot. See [journal storage](architecture.md#journal-storage)
+and [corruption and recovery tests](../tests/test_scale_recovery.py).
 
 Before decoding retained snapshots or segment bodies, compaction computes
 `eligible_event_count = max(0, live_event_count - retain_tail_events)` within the
@@ -562,8 +604,11 @@ automatic memory policy:
 
 ### 1.11 V1 automatic memory policy
 
-V1 memory maintenance is a service-owned policy, not an integration-specific
-manual bridge call.
+The HTTP server starts one scheduled policy worker. Its default timer checks
+every 60 seconds. Due decisions use the stored schedule, pressure and cleanup
+rules. The optional [continuous workers](operations.md#choose-a-server-profile)
+can advance the model, journal and idempotency records between scheduled
+passes. Worker flags are process settings outside the persisted policy.
 
 With `maintenance.enabled` and `maintenance.rebuild_indexes` enabled, a due
 index phase refreshes configured derived indexes. Atom mutations already update
@@ -720,8 +765,9 @@ storage_cleanup:
     max_events_per_segment: 512
     min_events_per_segment: 128
     pressure_min_events_per_segment: 64
+    max_segment_bytes: 67108864
     retain_tail_events: 128
-    retain_snapshots: 1
+    retain_snapshots: 2
     retain_full_segments: 2
   sqlite_compaction:
     checkpoint_wal: true
@@ -766,7 +812,35 @@ GET /v1/health/memory-inventory
   or a bounded summary while exact diagnostics refresh in the background
 
 GET /v1/health/capacity
-  reports used and allocated bytes, capacity pressure, and admission queues
+  reports used and allocated bytes, capacity pressure, journal_storage,
+  request_admission and concurrency.writer_admission
+  includes continuous_maintenance and early_checkpoints only when enabled
+
+GET /v1/verify
+  returns journal and replay results at one read revision
+  inspect both statuses and the reported verification_scope
+
+POST /v1/events:capture
+  X-AMOS-Capture-Receipt: amos.capture-receipt.v1 selects a small reply
+  the response format does not alter the identity of a keyed mutation
+
+POST /v1/memory-transactions:commit
+  atomically applies typed changes and compare-and-swap head transitions
+  receipt_source_type requests a nested receipt and requires idempotency_key
+  prior_read binds the processor and prior payload digest for one existing project head
+  transaction_capture requires --transaction-captures, prior_read and a receipt
+  verify_new_evidence verifies new actor-visible evidence alongside the capture
+  provenance_read resolves cited source references within the guarded transaction
+
+POST /v1/memory-transactions:observe
+  returns a checksum-checked projection by exact event ID
+  complete_visibility=false means some details were withheld
+
+POST /v1/memory-heads:get and POST /v1/memory-series:versions:get
+  resolve current or exact historical heads under scope and access checks
+
+POST /v1/cognitive-workspaces:compile and POST /v1/interaction-projections:compile
+  compile protected interaction context or project an ordered transcript
 
 POST /v1/packets:retrieve
   returns a packet from the current graph view
@@ -787,10 +861,13 @@ POST /v1/atoms:get
   queues a background policy tick when run_policy is true
 
 POST /v1/canonical-records:batch-get
-  returns at most 2048 exact atom statuses and 1024 canonical heads from one
+  accepts up to 2048 explicit atom IDs and 1024 canonical heads for one
   revision-pinned read snapshot
   returns each visible atom payload once in items_by_id and preserves the same
   scope, access, lifecycle, health, and supersession boundaries as exact reads
+  ordinary payload_only reads with heads advertise supports_prior_read
+  --transaction-captures also advertises supports_transaction_capture and
+  supports_verified_evidence on these reads
   does not invoke associative ranking or schedule memory policy work
 
 POST /v1/evidence:batch-get
@@ -815,7 +892,8 @@ POST /v1/reasoning-frames:compile
   exposes page descriptors for omitted units and compressed residents with deeper detail
 
 POST /v1/reasoning-pages:load
-  accepts one descriptor from the active frame plus its exact revision
+  accepts an original descriptor and frame revision, optionally revalidating
+  a source-bound page across a short evidence-only advance
   returns focused or supporting detail while preserving conclusions,
   constraints, commitments, temporal sequence, conflicts and source references
 
@@ -967,10 +1045,18 @@ Reasoning frames and pages are generated views over canonical atoms and edges;
 they are not new atom types and are not durable state. A frame revision is the
 pair `graph_version` plus `journal_head`. Page descriptors contain the frame ID,
 that revision, coherent source/relationship references and a deterministic
-descriptor digest. Page loading requires an exact revision match. If canonical
-memory changed, HTTP returns `409 Conflict` with `code: "stale_revision"`,
-`expected_revision`, `current_revision`, and `retryable: false`. The client must
-recompile the frame and must never merge the stale page with the earlier view.
+descriptor digest. Page loading requires an exact revision match by default.
+A revision conflict returns HTTP 409 with `code: "stale_revision"`,
+`expected_revision`, `current_revision` and `retryable: false`. Recompile
+the frame after this error.
+
+The optional evidence-only path requires `task_context.bind_page_sources`
+at compilation, a descriptor with `source_revision_digest` and
+`allow_evidence_advance: true` on load. The live tail must connect both
+revisions through at most 64 consecutive `evidence_captured` events. Gaps,
+intervening mutations or a pruned chain cannot prove this condition. AMOS
+rechecks the descriptor and access rules and returns the current page
+revision on success. [Executable example](../tests/test_scale_recovery.py)
 
 `scope` is trusted transport input supplied by the runtime, never by model tool
 arguments. Both seed discovery and required relational closure apply scope and
@@ -1186,12 +1272,14 @@ creation, and cleanup reclaims a bounded number of free pages. Existing
 databases need one explicitly enabled, idle-gated full `VACUUM` to adopt
 incremental auto-vacuum and visibly shrink pre-existing file slack.
 
-Derived-index maintenance similarly refreshes lexical rows in bounded write
-batches and performs LSA computation on a pinned read snapshot. Publication
-revalidates the base revision; if a canonical write advanced it, AMOS publishes
-stale metadata with no stale latent vectors rather than claiming freshness.
-Steward clustering and conflict planning also runs on a pinned read snapshot;
-its canonical publication fails closed when that base revision advances.
+In continuous mode routine scheduled maintenance handles lexical repairs.
+The model worker builds from frozen inputs and rechecks model identity,
+indexed term changes, visibility and admission before publishing. Safe
+concurrent growth can yield `published_partial_progress: true` and
+`status: stale` together. The model stays labeled with the build revision.
+An invalidated candidate leaves the previous generation intact. Steward
+clustering and conflict planning use a pinned snapshot and reject stale
+canonical publication. [Search freshness](architecture.md#search-freshness)
 
 V1-local policy execution profile:
 
@@ -1431,7 +1519,9 @@ schema artifacts:
 storage artifacts:
   SQLite migration for the v1 service-owned store
   optional/future Postgres migration contract
-  event_journal migration
+  live event journal and runtime-created v2 segments, snapshots, chunks and pins
+  compact event receipts and idempotency records
+  current memory heads and series version history
   atoms migration
   edges migration
   evidence metadata migration
@@ -1481,10 +1571,12 @@ service artifacts:
   CLI commands for init, capture, commit, retrieve, ratify-proposal,
   provenance-analysis, diachronic-status, self-awareness, agentic-recall,
   steward, distill, merge, maintenance, memory policy, maintenance processors,
-  capacity, SMP analysis, health, verify, and serve
+  capacity, SMP analysis, health, upgrade-journal, verify, and serve
 
-active worker artifact:
-  background memory policy worker
+HTTP workers:
+  scheduled memory policy by default
+  optional continuous model, journal and idempotency workers
+  optional passive early checkpoints
 
 in-process operation adapters:
   journal verification adapter
@@ -1503,7 +1595,7 @@ Acceptance status:
 
 | Gate | Status | Verified v1-local boundary |
 | --- | --- | --- |
-| Schema | Implemented | Envelope fields are excluded from payloads; required fields, JSON Schema property types, and score bounds are enforced by dependency-free runtime validators and tests. |
+| Schema | Partial | Runtime tests cover envelope separation, required fields, property types and scores. Some optional HTTP request fields lack matching static declarations. |
 | Journal | Implemented | Canonical graph mutations append checksummed `EventJournalEntry` records with authorization and expected-version context. |
 | Projection | Implemented | Strong mutations append their event and project graph changes in one SQLite transaction. |
 | Interaction continuity | Implemented | Per-conversation interaction-stream CAS binds immutable event order; v2 discourse-state entries retain caller-defined class/authority provenance; heads advance independently; both indexes rebuild from the retained journal; v2 interaction projections can include bounded access-filtered typed linked lineage without semantic interpretation. |
@@ -1514,9 +1606,9 @@ Acceptance status:
 | Authorization | Implemented | Scope, visibility, mutation roles, trust, capabilities, and evidence visibility are independently exercised. |
 | Deletion | Partial | Expired atom and edge payload rows are physically removed after durable tombstone/retired-identity publication; hot derived state and packet copies are purged. External evidence archives, encryption keys, and backups remain integration responsibilities. |
 | Capacity | Partial | Used SQLite main-file bytes plus WAL drive one pressure mode, cleanup/checkpoint escalation, and packet degradation. Per-tier budgets and external-object-store capacity are planned. |
-| SMP and processor packs | Implemented | Deterministic processors produce advisory proposals; only policy-approved low-risk atoms auto-commit. |
+| SMP and processor packs | Implemented | Deterministic processors produce advisory proposals; only policy-approved low-risk derived atoms and eligible edges auto-commit. |
 | Memory policy | Implemented | Background and operator-triggered deterministic maintenance paths are tested without an LLM. |
-| Performance | Evidence plus bounded smoke checks | The local benchmark measures in-process performance. A 24-atom pytest workload checks that deliberation and root-provenance p95 latencies each stay below one second. Production-scale acceptance thresholds are planned. |
+| Performance | Evidence plus bounded smoke checks | [In-process checks and HTTP trials](v1-verification.md#performance-evidence) cover distinct workloads. Sustained production capacity remains unqualified. |
 | Observability | Implemented with declared constants | Readiness, memory inventory, capacity, worker status, index freshness, retrieval outcomes, and deletion residuals are reportable. Projection lag is fixed at zero in the single-process transactional profile. |
 
 [`v1-verification.md`](v1-verification.md) maps implemented and partial gates to

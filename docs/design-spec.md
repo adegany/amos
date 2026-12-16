@@ -3,6 +3,7 @@
 **Project name:** Amos
 **Expansion:** Agent Memory Operating System
 **Status:** Long-term architecture and design intent
+**Running system:** [v1-local architecture](architecture.md) and [operations guide](operations.md)
 **Verified implementation contract:** [`v1-local-contract.md`](v1-local-contract.md)
 **Implementation evidence:** [`v1-verification.md`](v1-verification.md)
 **Roadmap:** [`roadmap.md`](roadmap.md)

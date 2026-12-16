@@ -2,9 +2,11 @@
 
 14 December 2026 · Local `codex/amos-10x` branches · AMOS `a08d225` and Cogito-Jev `f0e58ba`
 
+> **Historical trial.** See the [guarded write contract](developer-guide.md#atomic-writes-and-retries) for current capability checks.
+
 The [active-project follow-up](amos-project-directory.md) measures completed task and run references, lease updates and mixed traffic at 20 and 100 calls/s.
 
-**Hold promotion.** The cleaned branch passed the one-hour test at 20 calls/s with growing operation histories. Ordinary saves at 1,024 prior results took about 6 ms at p95. Completed task and run references still make large projects expensive, and every class missed its provisional latency budget.
+**The trial fell short of the release criteria.** The cleaned branch passed the one-hour test at 20 calls/s with growing operation histories. Ordinary saves at 1,024 prior results took about 6 ms at p95. Completed task and run references still make large projects expensive, and every class missed its provisional latency budget.
 
 ## What changed
 

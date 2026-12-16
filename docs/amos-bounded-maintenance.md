@@ -2,7 +2,9 @@
 
 14 December 2026 · Local `codex/amos-10x` branches · AMOS `24754f1` and `6bbd492` · Cogito-Jev `d673f13`
 
-**Hold promotion.** The [next performance plan](amos-next-performance-plan.md) calls for a tenfold increase in completed throughput, p95 at or below a tenth of the qualified control for every class and no p99 regressions. There is still no qualifying control. Service capacity, internal compute improvements and client response times are reported separately.
+> **Historical trial.** For the current worker flags, defaults and counters, see [server profiles](operations.md#choose-a-server-profile).
+
+**The trial fell short of the release criteria.** The [next performance plan](amos-next-performance-plan.md) calls for a tenfold increase in completed throughput, p95 at or below a tenth of the qualified control for every class and no p99 regressions. There is still no qualifying control. Service capacity, internal compute improvements and client response times are reported separately.
 
 Later tests cover [partitioned journal publication and bundled writes](amos-journal-partitions.md) and [growing project histories](amos-project-operations.md).
 
