@@ -450,7 +450,7 @@ class SQLiteStore:
             try:
                 # BEGIN is deferred in SQLite. This first read is what pins the
                 # WAL snapshot before any service composes a multi-query view.
-                self.memory_revision()
+                pinned = self.memory_revision()
                 yield self.conn
                 completed = True
             except sqlite3.OperationalError:
@@ -467,6 +467,11 @@ class SQLiteStore:
                 self._local.read_depth = 0
                 self._local.search_indexes = None
                 self._local.deferred_writes = []
+            # A long worker read can pin many commits. Give the worker the
+            # first chance to checkpoint them after releasing its snapshot.
+            # PASSIVE never waits for readers. SQLite's automatic limit stays on.
+            if (self.workset or self.partition_journal) and self.graph_version() != pinned["graph_version"]:
+                self.checkpoint_wal()
         if completed and deferred_writes:
             self._flush_deferred_writes(deferred_writes)
 

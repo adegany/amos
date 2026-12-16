@@ -518,3 +518,33 @@ def test_cooccurrence_matches_per_document_additions_across_blocks():
             for j in present:
                 expected[i][j] += weights[i] * weights[j]
     assert _cooccurrence_matrix(docs, terms, counts) == expected
+
+
+@pytest.mark.parametrize("worker", ["policy", "journal", "foreground"])
+def test_worker_checkpoints_only_after_releasing_changed_snapshot(amos, monkeypatch, worker):
+    store = amos.store
+    if worker == "policy":
+        store.enable_bounded_maintenance()
+    if worker == "journal":
+        store.partition_journal = True
+    limit = store.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+    checkpoint = store.checkpoint_wal
+    calls = []
+
+    def observe():
+        assert not store.in_read_snapshot and not store.conn.in_transaction
+        calls.append(checkpoint()["mode"])
+
+    monkeypatch.setattr(store, "checkpoint_wal", observe)
+    with closing(Amos(store.path)) as writer:
+        with store.read_snapshot():
+            prior = store.graph_version()
+        assert not calls
+        with store.read_snapshot():
+            with store.read_snapshot():
+                add(writer, "later")
+            assert not calls and store.graph_version() == prior
+        assert calls == ([] if worker == "foreground" else ["PASSIVE"])
+        assert store.get_atom("later") and store.graph_version() == prior + 1
+        assert store.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == limit > 0
+        assert amos.verify_replay()["status"] == "ok"
