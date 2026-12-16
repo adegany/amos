@@ -259,17 +259,6 @@ class GraphService:
         seen: set[tuple[str, str, str]] = set()
         reference_kinds: dict[str, set[str]] = {}
 
-        def active_atom(ref: Any) -> dict[str, Any] | None:
-            ref_id = str(ref or "")
-            if not ref_id or ref_id == atom_id:
-                return None
-            existing = self.store.get_atom(ref_id)
-            if existing is None or existing.get("deleted"):
-                return None
-            if existing.get("lifecycle_state") != "active":
-                return None
-            return existing
-
         def add(
             source_ref: Any,
             target_ref: Any,
@@ -283,9 +272,9 @@ class GraphService:
             target = str(target_ref or "")
             if not source or not target or source == target:
                 return
-            if source != atom_id and active_atom(source) is None:
+            if source != atom_id and self.store.active_atom_type(source) is None:
                 return
-            if target != atom_id and active_atom(target) is None:
+            if target != atom_id and self.store.active_atom_type(target) is None:
                 return
             key = (source, target, relation)
             if key in seen:
@@ -405,9 +394,8 @@ class GraphService:
             }
             relation = relation_by_type[str(atom["type"])]
             for ref in _structured_ref_list(atom.get("evidence_refs")):
-                source = active_atom(ref)
-                if source and source.get("type") == "self_model":
-                    add(source["id"], atom_id, relation)
+                if self.store.active_atom_type(ref) == "self_model":
+                    add(ref, atom_id, relation)
 
         for raw in payload.get("graph_relations", []):
             if not isinstance(raw, Mapping):

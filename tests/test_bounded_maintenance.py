@@ -416,3 +416,59 @@ def test_fold_failure_does_not_retire_live_events(amos, monkeypatch):
     assert len(amos.store.list_live_events()) == 1
     assert amos.verify_replay()["status"] == "ok"
     assert compact(amos, incremental=False)["status"] == "completed"
+
+
+@pytest.mark.parametrize("limit", [1, 2, 10])
+def test_graph_neighbor_window_matches_scan_without_loading_unrelated_rows(amos, monkeypatch, limit):
+    store = amos.store
+    amos.commit_atom({"id": "root", "type": "semantic", "payload": {"summary": "anchor"}})
+    for key in ("a", "b", "c", "d", "e", "f"):
+        add(amos, key, refs=[capture(amos, key)])
+    amos.commit_memory_transaction(
+        actor="test", idempotency_key="links", edges=[
+            {"source_ref": a, "target_ref": b, "relation": "rel:supports"}
+            for a, b in [("root", "b"), ("a", "root"), ("root", "c"),
+                         ("b", "d"), ("d", "e"), ("f", "root")]
+        ],
+    )
+    amos.archive_atom("c")
+    amos.delete_atom("f", reason="withdrawn")
+    with store.transaction() as conn:
+        conn.execute("UPDATE amos_atoms SET updated_at='2026-02-01T00:00:00Z'")
+
+    def window():
+        return amos.stewardship._maintenance_evidence_window(
+            scope={}, domain="generic", max_atoms=limit, max_events=0, max_retrieval_outcomes=0,
+            request=MaintenanceWindowRequest(atom_types=("semantic",), include_graph_neighbors=True),
+        )
+
+    expected = window()
+    assert [a["id"] for a in expected.atoms] == ["root", "a", "b"][:limit]
+    store.enable_bounded_maintenance()
+    monkeypatch.setattr(store, "list_edges", lambda: pytest.fail("unbounded edge scan"))
+    select = store.list_atoms_filtered
+
+    def bounded(**kwargs):
+        assert 0 < kwargs["limit"] <= limit
+        return select(**kwargs)
+
+    monkeypatch.setattr(store, "list_atoms_filtered", bounded)
+    assert replace(window(), generated_at=expected.generated_at) == expected
+
+
+def test_smp_resolves_tokens_only_once_per_atom_per_pass(amos, monkeypatch):
+    for n in range(30):
+        add(amos, f"item-{n}")
+    service = amos.stewardship
+    original = service._atom_search_index
+    calls = Counter()
+
+    def count(atom):
+        calls[atom["id"]] += 1
+        return original(atom)
+
+    monkeypatch.setattr(service, "_atom_search_index", count)
+    service.run_smp_analysis()
+    assert len(calls) == 30 and set(calls.values()) == {1}
+    service.run_smp_analysis()
+    assert set(calls.values()) == {2}

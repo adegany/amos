@@ -1904,6 +1904,13 @@ class SQLiteStore:
         row = self.conn.execute("SELECT * FROM amos_atoms WHERE id = ?", (atom_id,)).fetchone()
         return None if row is None else self._row_dict(row)
 
+    def active_atom_type(self, atom_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT type FROM amos_atoms WHERE id=? AND deleted=0 AND lifecycle_state='active'",
+            (atom_id,),
+        ).fetchone()
+        return row[0] if row else None
+
     def any_reference_exists(self, refs: Sequence[str]) -> bool:
         """Check both namespaces, including deleted atoms, without reading metadata."""
         for start in range(0, len(refs), 128):
@@ -2340,8 +2347,8 @@ class SQLiteStore:
         if atom_ids is not None:
             if not atom_ids:
                 return []
-            clauses.append(f"id IN ({','.join('?' for _ in atom_ids)})")
-            params.extend(atom_ids)
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(atom_ids))
         self._append_payload_filter_sql(
             clauses,
             params,

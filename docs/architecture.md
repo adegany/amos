@@ -155,7 +155,12 @@ chunks can be collected after publication.
 
 The continuous journal worker can extend eligible snapshots with changes.
 Partitioning seals the changing suffix after 16 steps or a 1 MiB target,
-allowing later snapshots to share sealed data. Deletions, unsupported edits
-and manifest limits can still require a full rebuild. The codec stays the same
-across both paths. [Verification and recovery](operations.md#verify-and-recover)
+allowing later snapshots to share sealed data. For stewardship, decay, cleanup,
+reference repair and projected retrieval feedback, the worker appends complete
+projections. When maintenance removes an atom or edge, it rewrites every map
+containing that ID at the same position in the new manifest. The old generation keeps its pins.
+The worker caches map keys with verified chunk digests and checks the compressed
+bytes again on each pass. Direct deletion, legacy feedback that needs a prior edge,
+unsupported edits and manifest limits can still require a full rebuild. Both paths
+use the same codec. [Verification and recovery](operations.md#verify-and-recover)
 describe what can still be checked after payload retention expires.

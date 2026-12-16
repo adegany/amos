@@ -499,12 +499,14 @@ class StewardshipService:
         clusters = self.smp.cluster(atoms)
         conflicts = self.smp.detect_conflicts(atoms)
         health = [self.smp.propose_health(atom) for atom in atoms]
+        # Every link comparison in this pass uses the same atom projections.
+        tokens = {}
         links = []
         for index, atom in enumerate(atoms):
             links.extend(
                 self.smp.propose_links(
                     atom,
-                    self._smp_link_candidates(atom, atoms[index + 1 :]),
+                    self._smp_link_candidates(atom, atoms[index + 1 :], tokens),
                 )
             )
         outputs = shape_reports + clusters + conflicts + health + links
@@ -531,17 +533,23 @@ class StewardshipService:
         self,
         atom: Mapping[str, Any],
         candidates: Sequence[Mapping[str, Any]],
+        tokens: dict[str, set[str]],
         *,
         limit: int = 24,
     ) -> list[Mapping[str, Any]]:
         if len(candidates) <= limit:
             return list(candidates)
-        atom_index = self._atom_search_index(atom)
-        atom_tokens = set(atom_index["tokens"])
+
+        def terms(record):
+            key = record["id"]
+            if key not in tokens:
+                tokens[key] = set(self._atom_search_index(record)["tokens"])
+            return tokens[key]
+
+        atom_tokens = terms(atom)
         scored = []
         for candidate in candidates:
-            candidate_tokens = set(self._atom_search_index(candidate)["tokens"])
-            overlap = len(atom_tokens.intersection(candidate_tokens))
+            overlap = len(atom_tokens.intersection(terms(candidate)))
             same_type = 1 if candidate.get("type") == atom.get("type") else 0
             if overlap <= 0 and not same_type:
                 continue
@@ -1088,8 +1096,7 @@ class StewardshipService:
             if request.max_atoms is not None
             else caller_limit
         )
-        if (self.store.workset and not scope and not request.graph_metadata_profiles
-                and not request.include_graph_neighbors):
+        if self.store.workset and not scope and not request.graph_metadata_profiles:
             with self.store.read_snapshot():
                 atoms, edges, visible_count, lifecycle_counts, type_counts = self.store.workset.window(
                     request, effective_limit

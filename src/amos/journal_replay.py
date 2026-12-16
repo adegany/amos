@@ -18,7 +18,7 @@ def empty_replay_state() -> dict[str, Any]:
         "heads": {},
         "head_history": {},
         "tombstones": {},
-        "known_edge_ids": set(),
+        "known_edge_ids": {},
     }
 
 
@@ -32,22 +32,24 @@ def normalize_replay_state(
         "heads": dict(value.get("heads") or {}),
         "head_history": dict(value.get("head_history") or {}),
         "tombstones": dict(value.get("tombstones") or {}),
-        "known_edge_ids": {
-            str(item) for item in value.get("known_edge_ids", []) if str(item)
-        },
+        # Keep the snapshot's sorted run intact while checking insert-only
+        # edges, including retired IDs. Only the new suffix arrives unordered.
+        "known_edge_ids": dict.fromkeys(
+            str(item) for item in value.get("known_edge_ids", ()) if str(item)
+        ),
     }
 
 
 def serializable_replay_state(state: Mapping[str, Any]) -> dict[str, Any]:
-    normalized = normalize_replay_state(state)
+    """Serialize an already normalized replay result without copying its maps."""
     return {
         "schema": "amos.journal-replay-state.v1",
-        "atoms": normalized["atoms"],
-        "edges": normalized["edges"],
-        "heads": normalized["heads"],
-        "head_history": normalized["head_history"],
-        "tombstones": normalized["tombstones"],
-        "known_edge_ids": sorted(normalized["known_edge_ids"]),
+        "atoms": state["atoms"],
+        "edges": state["edges"],
+        "heads": state["heads"],
+        "head_history": state["head_history"],
+        "tombstones": state["tombstones"],
+        "known_edge_ids": sorted(state["known_edge_ids"]),
     }
 
 
@@ -63,7 +65,7 @@ def replay_events(
     heads: dict[str, dict[str, Any]] = state["heads"]
     head_history: dict[str, dict[str, Any]] = state["head_history"]
     tombstones: dict[str, dict[str, Any]] = state["tombstones"]
-    known_edge_ids: set[str] = state["known_edge_ids"]
+    known_edge_ids: dict[str, None] = state["known_edge_ids"]
 
     def replay_edge_projection(edge: Mapping[str, Any]) -> dict[str, Any]:
         projected = dict(edge)
@@ -78,13 +80,13 @@ def replay_events(
         edge_id = str(edge["edge_id"])
         if edge_id in known_edge_ids:
             return
-        known_edge_ids.add(edge_id)
+        known_edge_ids[edge_id] = None
         if not edge.get("deleted"):
             edges[edge_id] = replay_edge_projection(edge)
 
     def replay_upserted_edge(edge: Mapping[str, Any]) -> None:
         edge_id = str(edge["edge_id"])
-        known_edge_ids.add(edge_id)
+        known_edge_ids[edge_id] = None
         if edge.get("deleted"):
             edges.pop(edge_id, None)
         else:

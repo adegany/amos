@@ -265,3 +265,84 @@ def test_invalid_range_rejected_before_publish(amos):
     with pytest.raises(ValueError, match="partition boundary"):
         compact(store, 2)
     assert len(store.list_live_events()) == 2
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_cleanup_rewrites_all_prior_projections_and_recovers(amos, monkeypatch, split):
+    store = amos.store
+    enable(store)
+    if split:
+        monkeypatch.setattr(journal_chunks, "PART_BYTES", 512)
+    old = "2020-01-01T00:00:00Z"
+    amos.configure_memory_policy(
+        maintenance={"enabled": False}, distillation={"enabled": False},
+        maintenance_distiller={"enabled": False}, decay={"enabled": False},
+        storage_cleanup={
+            "enabled": True, "idle_after_seconds": 0, "min_interval_seconds": 0,
+            "delete_stale_after_seconds": 0, "protect_hot_references": False,
+            "sqlite_compaction": {"checkpoint_wal": False, "vacuum_enabled": False},
+        },
+    )
+    for key in ("expired", "keep"):
+        amos.commit_atom({
+            "id": key, "type": "belief", "payload": {"claim": key},
+            "created_at": old, "observed_at": old, "updated_at": old,
+            "health_status": "stale" if key == "expired" else "healthy",
+        })
+    amos.commit_memory_transaction(
+        actor="test", idempotency_key="link",
+        edges=[{"source_ref": "keep", "target_ref": "expired", "relation": "rel:supports"}],
+    )
+    compact(store, 20)
+    before = store.latest_journal_snapshot()["state"]
+    # Repeat the same projections in an open partition above a sealed copy.
+    with store.transaction() as conn:
+        store.append_event(conn, actor="test", event_type="steward_run", payload={
+            "projected_atoms": list(before["atoms"].values()),
+            "projected_edges": list(before["edges"].values()),
+        })
+    assert compact(store, 1)["snapshot_build"] == "partition_extend"
+    amos.run_memory_policy(force=True, trigger="test")
+    result = compact(store, 20)
+    assert result["snapshot_build"] == "partition_extend"
+    saved = store.latest_journal_snapshot()["state"]
+    assert set(saved["atoms"]) == {"keep"} and "expired" in saved["tombstones"]
+    assert not saved["edges"] and saved["known_edge_ids"] == before["known_edge_ids"]
+    assert saved == store.recover_previous_snapshot()["state"]
+    assert amos.verify_journal_chain()["status"] == amos.verify_replay()["status"] == "ok"
+    with store.transaction() as conn:
+        conn.execute("UPDATE amos_journal_snapshots SET state_blob=X'00' WHERE snapshot_id=?",
+                     (result["snapshot_id"],))
+    assert store.restore_latest_snapshot()["status"] == "restored"
+    assert store.latest_journal_snapshot()["state"] == saved
+    assert not store.conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_maintenance_delta_handles_removal_during_seal_and_legacy_feedback(amos, monkeypatch):
+    store = amos.store
+    enable(store)
+    monkeypatch.setattr(journal_chunks, "PARTITION_STEPS", 1)
+    amos.commit_atom({"id": "keep", "type": "belief", "payload": {"claim": "unchanged"}})
+    compact(store, 1)
+
+    def project(kind, **payload):
+        with store.transaction() as conn:
+            store.append_event(conn, event_type=kind, payload=payload, actor="test")
+
+    edge = {"edge_id": "β", "relation": "rel:supports", "derivation": {"source": "test"}}
+    project("steward_run", projected_edges=[edge])
+    assert compact(store, 1)["snapshot_build"] == "partition_extend"
+    project("decay_policy_applied", projected_edges=[{"edge_id": "β", "deleted": 1}])
+    project("memory_transaction_committed", projected_edges=[edge])
+    assert compact(store, 2)["snapshot_build"] == "partition_seal"
+    state = store.latest_journal_snapshot()["state"]
+    assert not state["edges"] and state["known_edge_ids"] == ["β"]
+    assert state == store.recover_previous_snapshot()["state"]
+    project("memory_reference_contract_repaired", projected_edges=[edge])
+    project("retrieval_outcome_recorded", projected_edges=[{**edge, "version": 2}])
+    compact(store, 2)
+    project("retrieval_outcome_recorded", feedback={"updated_edges": [{"edge_id": "β", "used_count": 3}]})
+    assert compact(store, 1)["snapshot_build"] == "full"
+    state = store.latest_journal_snapshot()["state"]
+    assert state["edges"]["β"]["version"] == 3
+    assert state == store.recover_previous_snapshot()["state"]

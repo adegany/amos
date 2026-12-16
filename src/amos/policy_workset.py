@@ -113,22 +113,21 @@ class PolicyWorkset:
         """Check all endpoints, including ones outside the rotating atom window."""
         invalid, proposed = [], []
         rows = self.conn.execute("""
-            SELECT e.edge_id, e.relation, s.lifecycle_state, t.lifecycle_state
-            FROM amos_edges AS e
-            LEFT JOIN amos_atoms AS s ON s.id=e.source_ref AND s.deleted=0
-            LEFT JOIN amos_atoms AS t ON t.id=e.target_ref AND t.deleted=0
-            WHERE e.deleted=0 AND (
-                (e.relation IN (SELECT value FROM json_each(?))
-                 AND (s.lifecycle_state IS NOT 'active' OR t.lifecycle_state IS NOT 'active'))
-                OR (e.lifecycle_state='active' AND
-                    (s.lifecycle_state='proposed' OR t.lifecycle_state='proposed'))
+            WITH active AS (
+                SELECT id FROM amos_atoms WHERE deleted=0 AND lifecycle_state='active'
+            ), pending AS (
+                SELECT id FROM amos_atoms WHERE deleted=0 AND lifecycle_state='proposed'
+            )
+            SELECT edge_id, relation FROM amos_edges WHERE deleted=0 AND (
+                (relation IN (SELECT value FROM json_each(?))
+                 AND (source_ref NOT IN active OR target_ref NOT IN active))
+                OR (lifecycle_state='active' AND
+                    (source_ref IN pending OR target_ref IN pending))
             )
         """, (json.dumps(sorted(attachments)),))
-        for key, relation, source, target in rows:
-            if relation in attachments and (source != "active" or target != "active"):
-                invalid.append(key)
-            else:
-                proposed.append(key)
+        for key, relation in rows:
+            # Proposed endpoints also invalidate attachments. Give that rule priority.
+            (invalid if relation in attachments else proposed).append(key)
         return invalid, proposed, self.store.edge_count()
 
     def coverage_rows(self):
@@ -187,8 +186,7 @@ class PolicyWorkset:
         """))
 
     def window(self, request, effective_limit):
-        # Only the unscoped path without graph profile or neighbor expansion
-        # uses these SQL bounds. Count all candidates for honest coverage.
+        # Coverage describes the typed candidates before one-hop expansion.
         clauses = ["deleted=0"]
         params = []
         if request.lifecycle_states:
@@ -213,12 +211,25 @@ class PolicyWorkset:
             lifecycle_states=list(request.lifecycle_states) or None,
             prioritize_hot=True, limit=effective_limit,
         )
-        ids = json.dumps([a["id"] for a in atoms])
-        edges = [self.store._row_dict(row) for row in self.conn.execute("""
-            SELECT * FROM amos_edges WHERE deleted=0 AND
-                (source_ref IN (SELECT value FROM json_each(?))
-                 OR target_ref IN (SELECT value FROM json_each(?))) ORDER BY rowid
-        """, (ids, ids))]
+        ids = [a["id"] for a in atoms]
+        incident = """deleted=0 AND
+            (source_ref IN (SELECT value FROM json_each(:ids))
+             OR target_ref IN (SELECT value FROM json_each(:ids)))"""
+        if request.include_graph_neighbors and ids and len(ids) < effective_limit:
+            rows = self.conn.execute(
+                f"SELECT source_ref, target_ref FROM amos_edges WHERE {incident}",
+                {"ids": json.dumps(ids)},
+            )
+            neighbors = {ref for row in rows for ref in row}.difference(ids)
+            extra = self.store.list_atoms_filtered(
+                atom_ids=list(neighbors), lifecycle_states=list(request.lifecycle_states) or None,
+                prioritize_hot=True, limit=effective_limit - len(ids),
+            )
+            atoms.extend(extra)
+            ids.extend(a["id"] for a in extra)
+        edges = [self.store._row_dict(row) for row in self.conn.execute(
+            f"SELECT * FROM amos_edges WHERE {incident} ORDER BY rowid", {"ids": json.dumps(ids)}
+        )]
         return atoms, edges, visible, by_state, by_type
 
     def decay_atoms(self, heads, replacements, require_policy, *, include_head_payloads):

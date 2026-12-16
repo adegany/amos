@@ -6,7 +6,7 @@ import json
 import time
 import zlib
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 
 from .request_context import check_deadline
@@ -51,6 +51,7 @@ class Prefix:
     uncompressed: int
     sealed: int | None = None
     closing: dict | None = None
+    rewrites: dict[int, set[str]] = field(default_factory=dict)
 
 
 def _boundary(index):
@@ -76,28 +77,55 @@ def _boundary(index):
     return sealed, depth, depth >= PARTITION_STEPS or size >= PARTITION_TARGET
 
 
-def extendable(conn, previous, events, *, verified=None, partitioned=False, checkpoint=None):
-    """Reuse verified v2 maps only for append and head-CAS projections.
-
-    Older v2 readers already merge map groups in order. An update to a
-    head can replace its entry and supersede its predecessor. Any removal,
-    general edit or access change instead requires a fresh materialization.
-    """
-    if previous is None or previous["codec"] != CODEC:
-        return None
+def _removals(events, partitioned):
+    """Return keys to remove from every older map, or None for a full replay."""
+    removed = defaultdict(set)
     for event in events:
-        payload = event["payload"]
-        if event["event_type"] == "storage_cleanup_run" and not any(
-            payload.get(k) for k in ("projected_atoms", "projected_edges", "tombstones")
-        ):
-            continue
-        if event["event_type"] not in {
+        kind, payload = event["event_type"], event["payload"]
+        if kind in {
             "memory_transaction_committed", "evidence_captured", "atom_committed",
             "memories_distilled", "memory_policy_run",
         }:
+            if any(a.get("deleted") for a in payload.get("projected_atoms", ())):
+                return None
+            continue
+        if kind == "storage_cleanup_run" and not any(
+            payload.get(k) for k in ("projected_atoms", "projected_edges", "tombstones")
+        ):
+            continue
+        if not partitioned or kind not in {
+            "steward_run", "decay_policy_applied", "storage_cleanup_run",
+            "memory_reference_contract_repaired", "retrieval_outcome_recorded",
+        }:
             return None
-        if any(a.get("deleted") for a in payload.get("projected_atoms", ())):
+        # Legacy feedback patches its prior edge instead of projecting a replacement.
+        if (kind == "retrieval_outcome_recorded" and not payload.get("projected_edges")
+                and (payload.get("feedback") or {}).get("updated_edges")):
             return None
+        for section, key in (("atoms", "id"), ("edges", "edge_id")):
+            for item in payload.get("projected_" + section, ()):
+                if item.get("deleted"):
+                    removed[section].add(str(item[key]))
+    return removed
+
+
+def _map_keys(conn, raw):
+    # Only top-level IDs survive verification. JSON1 skips decoding the
+    # potentially large Python object graph. Embedded NULs need Python's parser.
+    if b"\\u0000" in raw:
+        return frozenset(json.loads(raw))
+    return frozenset(row[0] for row in conn.execute(
+        "SELECT key FROM json_each(?)", (raw.decode(),)
+    ))
+
+
+def extendable(conn, previous, events, *, verified=None, partitioned=False, checkpoint=None):
+    """Reuse verified v2 groups in reader order and prune superseded projections."""
+    if previous is None or previous["codec"] != CODEC:
+        return None
+    removed = _removals(events, partitioned)
+    if removed is None:
+        return None
     manifest = previous["state_blob"]
     if len(manifest) > MANIFEST_LIMIT or sha256(manifest).hexdigest() != previous["state_digest"]:
         raise ValueError("journal manifest digest mismatch")
@@ -114,6 +142,7 @@ def extendable(conn, previous, events, *, verified=None, partitioned=False, chec
     # compressed bytes to an already decoded and verified raw digest.
     # Every pass still reads and hashes every inherited chunk.
     validated = {}
+    rewrites = {}
     groups = []
     known = None
     uncompressed = compressed = total = 0
@@ -152,27 +181,45 @@ def extendable(conn, previous, events, *, verified=None, partitioned=False, chec
                 raise ValueError("invalid journal partition payload")
             closing.setdefault(name, {}).update(values)
             continue
+        # A single-part map can cache its ID set alongside the verified
+        # digest. A split map must be checked as a whole on a removal.
+        discard = removed.get(name)
+        index_keys = (partitioned and len(parts) == 1 and name in {"atoms", "edges"}
+                      and (verified is not None or discard is not None))
+        members = None
+        group_bytes = 0
         for key, length in checked(parts):
-            uncompressed += length
-            if uncompressed > TOTAL_LIMIT:
-                raise ValueError("journal decode budget exceeded")
-            # Check every inherited chunk before retiring the old fallback.
-            if verified is None:
-                compressed += _read(conn, key, length)[1]
+            payload = _payload(conn, key, length)
+            group_bytes += len(payload)
+            proof = (length, sha256(payload).digest()) if verified is not None else None
+            cached = verified.get(key) if verified is not None else None
+            if cached and cached[:2] == proof and (not index_keys or cached[2] is not None):
+                members = cached[2]
             else:
-                payload = _payload(conn, key, length)
-                proof = (length, sha256(payload).digest())
-                if verified.get(key) != proof:
-                    _decode(payload, key, length)
-                validated[key] = proof
-                compressed += len(payload)
+                raw = _decode(payload, key, length)
+                members = _map_keys(conn, raw) if index_keys else None
+            if proof:
+                validated[key] = (*proof, members)
+        if discard and len(parts) != 1:
+            members = _map_keys(conn, b"".join(_read(conn, k, n)[0] for k, n in checked(parts)))
+        if discard and (matches := discard.intersection(members)):
+            rewrites[len(groups)] = matches
+        else:
+            compressed += group_bytes
+            uncompressed += size
         groups.append([kind, name, parts])
     if not isinstance(known, list):
         raise ValueError("missing journal known edge ids")
     if verified is not None:
         verified.clear()
         verified.update(validated)
-    return Prefix(groups, depth + 1, known, compressed, uncompressed, sealed, closing)
+    if closing is not None:
+        for name in removed.keys() & closing.keys():
+            for key in removed[name]:
+                closing[name].pop(key, None)
+            if not closing[name]:
+                del closing[name]
+    return Prefix(groups, depth + 1, known, compressed, uncompressed, sealed, closing, rewrites)
 
 
 def _read(conn, key, length):
@@ -244,8 +291,8 @@ def _groups(value, *, extending=False):
 
 
 def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Archive:
-    groups = list(prefix.groups) if prefix else []
-    keys = {key for _, _, parts in groups for key, _ in parts}
+    groups = []
+    keys = set()
     uncompressed = prefix.uncompressed if prefix else 0
     compressed = prefix.compressed if prefix else 0
     pending = {}
@@ -265,16 +312,8 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             _read(store.conn, key, length)
         pending.clear()
 
-    if prefix and prefix.closing is not None:
-        # Finish a bounded partition before appending the next delta. Do not
-        # combine it with an arbitrarily large foreground event.
-        from itertools import chain
-
-        encoded_groups = chain(_groups(prefix.closing, extending=True),
-                               _groups(value, extending=True))
-    if encoded_groups is None:
-        encoded_groups = _groups(value, extending=prefix is not None)
-    for kind, name, raw in encoded_groups:
+    def append(kind, name, raw):
+        nonlocal uncompressed, compressed, buffered
         check_deadline("journal_stage")
         uncompressed += len(raw)
         if len(raw) > GROUP_LIMIT or uncompressed > TOTAL_LIMIT:
@@ -303,6 +342,31 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             parts.append([key, len(part)])
             keys.add(key)
         groups.append([kind, name, parts])
+
+    if prefix:
+        for i, (kind, name, parts) in enumerate(prefix.groups):
+            discard = prefix.rewrites.get(i)
+            if not discard:
+                groups.append([kind, name, parts])
+                keys.update(key for key, _ in parts)
+                continue
+            # A deleted ID may appear in several generations. Keep the other
+            # entries in their original position so a newer value still wins.
+            values = json.loads(b"".join(_read(store.conn, k, n)[0] for k, n in parts))
+            for key in discard:
+                values.pop(key, None)
+            append(kind, name, canonical_json(values).encode())
+    if prefix and prefix.closing is not None:
+        # Finish a bounded partition before appending the next delta. Do not
+        # combine it with an arbitrarily large foreground event.
+        from itertools import chain
+
+        encoded_groups = chain(_groups(prefix.closing, extending=True),
+                               _groups(value, extending=True))
+    if encoded_groups is None:
+        encoded_groups = _groups(value, extending=prefix is not None)
+    for kind, name, raw in encoded_groups:
+        append(kind, name, raw)
     flush()
     index = {"events": isinstance(value, list), "groups": groups}
     sealed_keys = None
@@ -313,7 +377,9 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
             if prefix.closing is not None:
                 index["sealed"] += len(prefix.closing)
                 index["depth"] = 1
-            if not repair:
+            # Replacing a sealed leaf starts a fresh pin series. The old
+            # generation retains its original pins until normal retirement.
+            if not repair and not prefix.rewrites:
                 sealed_keys = {key for _, _, parts in groups[:index["sealed"]] for key, _ in parts}
     manifest = canonical_json(index).encode()
     if len(manifest) > MANIFEST_LIMIT:
