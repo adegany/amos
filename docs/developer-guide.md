@@ -859,6 +859,10 @@ cannot select an adapter. Late registration cannot change the active rules.
   returns a function of the candidate atom and its edge count. Return a reason
   to archive a stale revision or `None` to continue normal policy. AMOS checks
   scope, current heads and protected types before consulting the rule.
+  Set `archive_head_profiles` to a tuple of profile names to limit the payloads
+  passed to `prepare_archive`. The default empty tuple includes every profile.
+  Bounded maintenance skips decoding unrelated active heads for this rule.
+  The filter leaves head protection and capacity counts unchanged.
 
 Keep hooks deterministic and free of side effects. Match the intended profiles
 narrowly. Search projections affect ranking, never visibility. See the

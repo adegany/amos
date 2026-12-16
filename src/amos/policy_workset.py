@@ -161,9 +161,9 @@ class PolicyWorkset:
         return {ref for ref, encoded in self.conn.execute("SELECT head_ref,scope FROM amos_memory_heads")
                 if maintenance_scope_visible(json.loads(encoded), scope)}
 
-    def head_actions(self, refs, terminal_profiles):
-        # Fetch archived heads for restoration and possible terminal heads for review.
-        params = (json.dumps(sorted(refs)), bool(terminal_profiles), json.dumps(list(terminal_profiles)))
+    def head_actions(self, refs, profiles):
+        # Fetch restoration candidates, terminal heads and adapter inputs together.
+        params = (json.dumps(sorted(refs)), bool(profiles), json.dumps(list(profiles)))
         return [self.store._row_dict(row) for row in self.conn.execute("""
             SELECT * FROM amos_atoms WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0
               AND (lifecycle_state='archived' OR (lifecycle_state='active' AND (
@@ -232,7 +232,7 @@ class PolicyWorkset:
         )]
         return atoms, edges, visible, by_state, by_type
 
-    def decay_atoms(self, heads, replacements, require_policy, *, include_head_payloads):
+    def decay_atoms(self, heads, replacements, require_policy, *, payload_refs):
         # Active heads count toward capacity but are never policyless victims.
         # Keep head payloads for adapter rules. Superseded rows with
         # no policy or active successor cannot affect pressure or proposals.
@@ -249,7 +249,7 @@ class PolicyWorkset:
         for row in rows:
             if row["id"] in heads and row["lifecycle_state"] == "active":
                 head = {"id": row["id"], "lifecycle_state": "active", "scope": json.loads(row["scope"])}
-                if include_head_payloads:
+                if row["id"] in payload_refs:
                     head["payload"] = json.loads(row["payload"])
                 yield head
             else:

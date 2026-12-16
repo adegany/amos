@@ -36,13 +36,22 @@ class MemoryAdapter:
     skill_part_of: Callable[[Record, Record], bool] | None = None
     terminal_heads: Mapping[str, Callable[[Record], bool]] = field(default_factory=dict)
     proposal_retention_seconds: Mapping[str, int] = field(default_factory=dict)
+    archive_head_profiles: tuple[str, ...] = ()
     prepare_archive: Callable[[Iterable[Record]], ArchiveRule] | None = None
 
+    def accepts_archive_head(self, atom: Record) -> bool:
+        payload = atom.get("payload")
+        return isinstance(payload, Mapping) and (
+            not self.archive_head_profiles or payload.get("profile") in self.archive_head_profiles
+        )
+
     def __post_init__(self) -> None:
-        if not isinstance(self.reference_prefixes, tuple) or any(
-            not isinstance(prefix, str) or not prefix for prefix in self.reference_prefixes
-        ):
-            raise ValidationError("reference prefixes must be a tuple of nonempty strings")
+        for name in ("reference_prefixes", "archive_head_profiles"):
+            values = getattr(self, name)
+            if not isinstance(values, tuple) or any(not isinstance(v, str) or not v for v in values):
+                raise ValidationError(f"{name} must be a tuple of nonempty strings")
+        if self.archive_head_profiles and self.prepare_archive is None:
+            raise ValidationError("archive_head_profiles requires prepare_archive")
         for name in ("terminal_heads", "proposal_retention_seconds"):
             rules = dict(getattr(self, name))
             if any(not isinstance(key, str) or not key for key in rules):

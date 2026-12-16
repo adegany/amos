@@ -117,6 +117,40 @@ def test_decay_respects_profiles_explicit_rules_and_scope(tmp_path, bounded, con
         assert service.verify_journal_chain()["status"] == service.verify_replay()["status"] == "ok"
 
 
+@pytest.mark.parametrize("bounded", [False, True])
+def test_archive_profiles_filter_only_the_rule_inputs(tmp_path, bounded):
+    received = []
+
+    def prepare(heads):
+        received.append([p["goal_ref"] for p in heads])
+        return lambda atom, degree: None
+
+    class Filtered(Catalog):
+        memory_adapter = MemoryAdapter(
+            archive_head_profiles=("catalog.registry",), prepare_archive=prepare,
+        )
+
+    with closing(Amos(tmp_path / "registry.db", maintenance_processors=[Filtered()])) as service:
+        if bounded:
+            service.store.enable_bounded_maintenance()
+        keys = ("registry", "unrelated")
+        service.commit_memory_transaction(
+            scope={"tenant": "shop"},
+            atoms=[{
+                "id": key, "type": "goal",
+                "payload": {"profile": f"catalog.{key}", "goal_ref": key, "revision": 1, "objective": key},
+            } for key in keys],
+            head_updates=[{
+                "series_kind": "goal_work", "series_id": key, "new_head_ref": key,
+                "expected_head_ref": None, "expected_head_version": 0,
+            } for key in keys],
+        )
+        service.configure_memory_policy(decay={"enabled": True, "max_atoms": 100})
+        service.run_memory_policy(force=True)
+        assert received == [["registry"]]
+        assert all(service.store.get_atom(key)["lifecycle_state"] == "active" for key in keys)
+
+
 def test_adapter_registration_is_atomic_and_startup_only(amos, tmp_path):
     class Another(Catalog):
         processor_id = "another"
@@ -136,3 +170,7 @@ def test_adapter_registration_is_atomic_and_startup_only(amos, tmp_path):
         MemoryAdapter(project_search=1)
     with pytest.raises(ValidationError):
         MemoryAdapter(reference_prefixes=("ok", ""))
+    with pytest.raises(ValidationError):
+        MemoryAdapter(archive_head_profiles=("catalog.registry",))
+    with pytest.raises(ValidationError):
+        MemoryAdapter(archive_head_profiles=("",), prepare_archive=prepare_archive)

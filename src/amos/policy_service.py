@@ -3219,8 +3219,9 @@ class PolicyService:
         terminal_head_plans: list[
             tuple[dict[str, Any], dict[str, Any]]
         ] = []
+        profiles = (*self.adapter.terminal_heads, *self.adapter.archive_head_profiles)
         possible_heads = (
-            workset.head_actions(current_head_refs, self.adapter.terminal_heads) if workset else
+            workset.head_actions(current_head_refs, profiles) if workset else
             (self.store.get_atom(ref) for ref in sorted(current_head_refs))
         )
         for atom in possible_heads:
@@ -3255,9 +3256,15 @@ class PolicyService:
         if decay.get("archive_superseded", True):
             superseded_refs = workset.replacements() if workset else self._active_superseded_refs()
         if workset:
+            # Count every active head toward capacity. Decode only those needed
+            # by the archive rule, preserving the decay scan's original order.
+            payload_refs = current_head_refs if self.adapter.prepare_archive is not None else ()
+            if self.adapter.archive_head_profiles:
+                payload_refs = {
+                    atom["id"] for atom in possible_heads if self.adapter.accepts_archive_head(atom)
+                }
             atoms = list(workset.decay_atoms(
-                current_head_refs, superseded_refs, require_atom_policy,
-                include_head_payloads=self.adapter.prepare_archive is not None,
+                current_head_refs, superseded_refs, require_atom_policy, payload_refs=payload_refs,
             ))
         else:
             atoms = self.store.list_atoms_filtered(
@@ -3274,7 +3281,7 @@ class PolicyService:
         if self.adapter.prepare_archive is not None:
             archive_rule = self.adapter.prepare_archive(
                 atom["payload"] for atom in atoms
-                if atom["id"] in current_head_refs and isinstance(atom.get("payload"), Mapping)
+                if atom["id"] in current_head_refs and self.adapter.accepts_archive_head(atom)
             )
         historically_satisfied_commitments = workset.satisfied_commitments() if workset else {
             str(edge.get("target_ref") or "")
