@@ -34,10 +34,9 @@ python3 -m amos.cli --db "$db" serve --host 127.0.0.1 --port 8765 \
 All switches below are **off by default** and apply to the server process.
 A launcher can choose different defaults. Keep the selected flags in its
 configuration. The continuous and early checkpoint workers require a file.
-For example, Cogito-Jev's `amos_bounded_maintenance` setting selects bounded
-maintenance, model pacing and journal partitioning together. Its
-[project write settings](architecture.md#compact-projects-are-a-client-format)
-control whether the launcher requests transaction captures.
+Clients negotiate [bundled captures](developer-guide.md#atomic-writes-and-retries)
+separately from worker settings. Each client owns its
+[project layout](architecture.md#compact-projects-are-a-client-format).
 
 | `serve` option | Effect |
 | --- | --- |
@@ -54,6 +53,26 @@ To go back to scheduled policy alone, drain work and restart without any
 switch that enables continuous workers. Leave transaction captures enabled
 while clients depend on them. Changing worker flags does not convert the
 journal, change retention or expand compact project records.
+
+## Keep host rules consistent
+
+Plain AMOS needs no external processor. For a database with custom search or
+retention rules, load the [adapter](developer-guide.md#host-memory-adapters)
+on startup. Make its package importable and pass the processor path before
+the subcommand, including on offline commands that rebuild indexes or apply
+policy. For example, a host can set `PROCESSOR` to `package.module:Processor`.
+
+```sh
+python3 -m amos.cli --db "$db" --maintenance-processor "$PROCESSOR" \
+  serve --host 127.0.0.1 --port 8765 --bounded-maintenance
+```
+
+When upgrading a database that used built-in domain rules, install the matching
+host processor before opening it with this version. Check
+`GET /v1/maintenance-processors` and verify known searches and lifecycle
+decisions on a copy. The server does not infer a host from stored records.
+Opening without the processor selects generic rules and can change future
+index entries and archival decisions. Keep the same configuration on restore.
 
 ## Monitor the service
 

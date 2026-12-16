@@ -414,52 +414,6 @@ def test_memory_policy_executes_atom_decay_policy(amos):
     )
 
 
-def test_decay_archives_isolated_noncanonical_authority_revision(amos):
-    atom = amos.commit_atom(
-        {
-            "id": "legacy_isolated_authority_revision",
-            "type": "procedure",
-            "payload": {
-                "profile": "test.authority-record.v1",
-                "trigger_context": "legacy registry reconciliation",
-                "steps": ["verify the old registry snapshot"],
-            },
-            "decay_policy": {
-                "enabled": False,
-                "protection_reason": "authoritative_plugin_registry",
-            },
-        }
-    )["atom"]
-    amos.configure_memory_policy(
-        enabled=True,
-        maintenance={"enabled": False},
-        distillation={"enabled": False},
-        storage_cleanup={"enabled": False},
-        decay={
-            "enabled": True,
-            "require_atom_policy": True,
-            "max_atoms": 100,
-            "max_active_atoms": 100,
-            "max_proposed_atoms": 100,
-        },
-    )
-
-    result = amos.run_memory_policy(
-        force=True,
-        trigger="orphaned-authority-revision-test",
-    )
-
-    assert result["results"]["decay"]["actions"] == [
-        {
-            "atom_ref": atom["id"],
-            "action": "archive",
-            "reason": "orphaned_noncanonical_authority_revision",
-            "health_status": "stale",
-            "lifecycle_state": "archived",
-        }
-    ]
-
-
 def test_memory_policy_pressure_archives_policyless_atoms_to_limit(amos):
     old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat().replace(
         "+00:00", "Z"
@@ -961,88 +915,6 @@ def test_memory_policy_protects_and_repairs_current_memory_heads(amos):
     assert amos.verify_replay()["status"] == "ok"
 
 
-def test_memory_policy_keeps_terminal_initiative_heads_out_of_hot_memory(amos):
-    scope = {"tenant": "terminal-head"}
-    terminal_payload = {
-        "profile": "cogito.internal-initiative.v1",
-        "goal_ref": "initiative:terminal",
-        "initiative_ref": "initiative:terminal",
-        "revision": 1,
-        "objective": "Complete one bounded initiative",
-        "summary": "The initiative is closed",
-        "status": "closed",
-        "lifecycle_stage": "closed",
-        "frontier_status": "closed",
-    }
-    amos.commit_memory_transaction(
-        scope=scope,
-        actor="terminal-head-test",
-        idempotency_key="terminal-head-seed",
-        atoms=[
-            {
-                "id": "legacy_terminal_initiative_head",
-                "type": "goal",
-                "payload": terminal_payload,
-            },
-            {
-                "id": "declared_terminal_initiative_head",
-                "type": "goal",
-                "payload": {
-                    **terminal_payload,
-                    "goal_ref": "initiative:declared-terminal",
-                    "initiative_ref": "initiative:declared-terminal",
-                },
-                "lifecycle_state": "archived",
-                "health_status": "healthy",
-                "decay_policy": {"retain_archived_head": True},
-            },
-        ],
-        head_updates=[
-            {
-                "series_kind": "goal_work",
-                "series_id": "initiative:terminal",
-                "expected_head_ref": None,
-                "expected_head_version": 0,
-                "new_head_ref": "legacy_terminal_initiative_head",
-            },
-            {
-                "series_kind": "goal_work",
-                "series_id": "initiative:declared-terminal",
-                "expected_head_ref": None,
-                "expected_head_version": 0,
-                "new_head_ref": "declared_terminal_initiative_head",
-            },
-        ],
-    )
-    amos.configure_memory_policy(
-        maintenance={"enabled": False},
-        distillation={"enabled": False},
-        maintenance_distiller={"enabled": False},
-        decay={"enabled": True, "max_atoms": 10},
-        storage_cleanup={"enabled": False},
-    )
-
-    result = amos.run_memory_policy(force=True, trigger="terminal-head-test")
-
-    assert amos.store.get_atom(
-        "legacy_terminal_initiative_head"
-    )["lifecycle_state"] == "archived"
-    assert amos.store.get_atom(
-        "declared_terminal_initiative_head"
-    )["lifecycle_state"] == "archived"
-    assert any(
-        action["atom_ref"] == "legacy_terminal_initiative_head"
-        and action["reason"] == "terminal_current_head"
-        for action in result["results"]["decay"]["actions"]
-    )
-    assert not any(
-        action["atom_ref"] == "declared_terminal_initiative_head"
-        and action["action"] == "restore"
-        for action in result["results"]["decay"]["actions"]
-    )
-    assert amos.verify_replay()["status"] == "ok"
-
-
 def test_memory_policy_archives_proposal_after_explicit_retention_window(amos):
     old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat().replace(
         "+00:00", "Z"
@@ -1075,49 +947,6 @@ def test_memory_policy_archives_proposal_after_explicit_retention_window(amos):
     )
 
     result = amos.run_memory_policy(force=True, trigger="proposal_retention_test")
-
-    assert result["results"]["decay"]["actions"] == [
-        {
-            "atom_ref": proposal["id"],
-            "action": "archive",
-            "reason": "proposed_retention_elapsed",
-            "health_status": "stale",
-            "lifecycle_state": "archived",
-        }
-    ]
-
-
-def test_memory_policy_archives_legacy_recall_strategy_without_retention(amos):
-    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat().replace(
-        "+00:00", "Z"
-    )
-    proposal = amos.propose_memory_atoms(
-        [
-            {
-                "id": "legacy_recall_strategy",
-                "type": "procedure",
-                "payload": {
-                    "profile": "cogito.memory-recall-strategy.v1",
-                    "trigger_context": "Recall bounded project evidence",
-                    "steps": ["Retrieve the requested canonical refs"],
-                    "review_status": "host_validated_bounded_recall",
-                    "subject_agent": "agent:test",
-                },
-                "created_at": old,
-                "observed_at": old,
-                "updated_at": old,
-            }
-        ]
-    )["proposals"][0]["atom"]
-    amos.configure_memory_policy(
-        maintenance={"enabled": False},
-        distillation={"enabled": False},
-        maintenance_distiller={"enabled": False},
-        decay={"enabled": True, "max_atoms": 10},
-        storage_cleanup={"enabled": False},
-    )
-
-    result = amos.run_memory_policy(force=True, trigger="legacy_recall_retention")
 
     assert result["results"]["decay"]["actions"] == [
         {
@@ -1807,106 +1636,6 @@ def test_health_does_not_call_active_memory_with_archived_lineage_isolated(amos)
     assert "isolated_active_atoms_present" not in inventory_quality["warnings"]
 
 
-def test_memory_policy_archives_obsolete_plugin_semantic_revisions(amos):
-    scope = {"system": "test", "namespace": "plugin-lifecycle"}
-    amos.commit_memory_transaction(
-        scope=scope,
-        actor="plugin-lifecycle-test",
-        atoms=[
-            {
-                "id": "current_plugin_activation",
-                "type": "procedure",
-                "payload": {
-                    "profile": "cogito.plugin-activation.v1",
-                    "plugin_name": "cogito.test-plugin",
-                    "package_digest": "sha256:current",
-                    "status": "active",
-                    "trigger_context": "test plugin activation",
-                    "steps": ["Expose the current plugin authority."],
-                    "authority_series_id": (
-                        "cogito.plugin-activation:cogito.test-plugin"
-                    ),
-                    "authority_revision": 1,
-                },
-                "decay_policy": {
-                    "enabled": False,
-                    "protection_reason": "authoritative_plugin_registry",
-                },
-            },
-            {
-                "id": "current_plugin_semantic",
-                "type": "capability",
-                "payload": {
-                    "profile": "cogito.skill-semantic-node.v1",
-                    "plugin_name": "cogito.test-plugin",
-                    "plugin_digest": "sha256:current",
-                    "semantic_kind": "semantic_capabilities",
-                    "name": "current capability",
-                    "subject_agent": "ent:agent:test",
-                    "description": "current capability",
-                },
-                "decay_policy": {
-                    "enabled": False,
-                    "protection_reason": "authoritative_plugin_registry",
-                },
-            },
-            {
-                "id": "obsolete_plugin_semantic",
-                "type": "capability",
-                "payload": {
-                    "profile": "cogito.skill-semantic-node.v1",
-                    "plugin_name": "cogito.test-plugin",
-                    "plugin_digest": "sha256:obsolete",
-                    "semantic_kind": "semantic_capabilities",
-                    "name": "obsolete capability",
-                    "subject_agent": "ent:agent:test",
-                    "description": "obsolete capability",
-                },
-                "decay_policy": {
-                    "enabled": False,
-                    "protection_reason": "authoritative_plugin_registry",
-                },
-            },
-        ],
-        edges=[{
-            "source_ref": "current_plugin_activation",
-            "target_ref": "current_plugin_semantic",
-            "relation": "rel:has_capability",
-            "evidence_refs": [],
-        }],
-        head_updates=[{
-            "series_kind": "authority_record",
-            "series_id": "cogito.plugin-activation:cogito.test-plugin",
-            "expected_head_ref": None,
-            "expected_head_version": 0,
-            "new_head_ref": "current_plugin_activation",
-        }],
-    )
-    amos.configure_memory_policy(
-        maintenance={"enabled": False},
-        distillation={"enabled": False},
-        maintenance_distiller={"enabled": False},
-        decay={"enabled": True, "max_atoms": 10},
-        storage_cleanup={"enabled": False},
-    )
-
-    result = amos.run_memory_policy(
-        force=True, trigger="obsolete_plugin_semantic_test"
-    )
-
-    assert amos.store.get_atom("current_plugin_semantic")[
-        "lifecycle_state"
-    ] == "active"
-    assert amos.store.get_atom("obsolete_plugin_semantic")[
-        "lifecycle_state"
-    ] == "archived"
-    assert any(
-        action["atom_ref"] == "obsolete_plugin_semantic"
-        and action["reason"] == "obsolete_plugin_semantic_revision"
-        for action in result["results"]["decay"]["actions"]
-    )
-
-
 def test_quality_diagnostics_accept_superseded_atoms_as_lineage_endpoints(amos):
     historical = amos.commit_atom({
         "id": "historical_superseded_source",
@@ -2043,7 +1772,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
         "health_status": "stale",
     })["atom"]
     lease = amos.sync_reference_leases(
-        owner_ref="cogito:pending-work:test",
+        owner_ref="example:pending-work:test",
         target_refs=[leased["id"]],
         scope={},
         replace=True,
@@ -2075,7 +1804,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
         if not late_published:
             late_published = True
             amos.store.sync_reference_leases(
-                owner_ref="cogito:pending-work:test",
+                owner_ref="example:pending-work:test",
                 target_refs=[late_leased["id"]],
                 scope={},
                 replace=False,
@@ -2099,7 +1828,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
     assert amos.store.get_atom(unleased["id"]) is None
 
     cleared = amos.sync_reference_leases(
-        owner_ref="cogito:pending-work:test",
+        owner_ref="example:pending-work:test",
         target_refs=[],
         scope={},
         replace=True,
@@ -2108,7 +1837,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
 
     large_frontier = [f"atom:pending-{index}" for index in range(4_101)]
     large = amos.sync_reference_leases(
-        owner_ref="cogito:pending-work:test",
+        owner_ref="example:pending-work:test",
         target_refs=large_frontier,
         scope={},
         replace=True,
@@ -2116,7 +1845,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
     assert large["published_count"] == len(large_frontier)
     assert large["retained_count"] == len(large_frontier)
     amos.sync_reference_leases(
-        owner_ref="cogito:pending-work:test",
+        owner_ref="example:pending-work:test",
         target_refs=[],
         scope={},
         replace=True,
@@ -2124,7 +1853,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
 
     with pytest.raises(ValidationError, match="target_refs must be an array"):
         amos.sync_reference_leases(
-            owner_ref="cogito:pending-work:test",
+            owner_ref="example:pending-work:test",
             target_refs="cleanup_leased_pending_input",
             scope={},
             replace=True,
@@ -2910,13 +2639,13 @@ def test_expiring_maintenance_lease_gate_releases_on_expiry_and_explicit_release
     )
 
     first = gate.acquire(
-        owner_ref="ent:agent:cogito:runtime-boot",
+        owner_ref="ent:agent:example:runtime-boot",
         reason="canonical_runtime_boot_recovery",
         ttl_seconds=10,
     )
     assert gate.admission()["allowed"] is False
     replacement = gate.acquire(
-        owner_ref="ent:agent:cogito:runtime-boot",
+        owner_ref="ent:agent:example:runtime-boot",
         reason="canonical_runtime_boot_recovery",
         ttl_seconds=10,
     )
@@ -2933,7 +2662,7 @@ def test_expiring_maintenance_lease_gate_releases_on_expiry_and_explicit_release
     assert gate.release(lease_id=first["lease_id"])["status"] == "not_found"
 
     second = gate.acquire(
-        owner_ref="ent:agent:cogito:runtime-boot",
+        owner_ref="ent:agent:example:runtime-boot",
         reason="canonical_runtime_boot_recovery",
     )
     assert gate.release(lease_id=second["lease_id"])["status"] == "released"
@@ -2962,7 +2691,7 @@ def test_background_policy_worker_preserves_request_while_lease_is_active():
     amos = PolicyAmos()
     gate = ExpiringMaintenanceLeaseGate()
     lease = gate.acquire(
-        owner_ref="ent:agent:cogito:runtime-boot",
+        owner_ref="ent:agent:example:runtime-boot",
         reason="canonical_runtime_boot_recovery",
     )
     worker = BackgroundMemoryPolicyWorker(

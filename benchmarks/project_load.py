@@ -1,4 +1,4 @@
-"""Open-loop project workload against a private loopback AMOS + local Jev client.
+"""Open-loop project workload against a private loopback AMOS server and host driver.
 
 Run the same file with baseline or candidate src directories on PYTHONPATH.
 There is deliberately no path or URL option. Fixtures are always disposable.
@@ -20,17 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
-import amos
 from amos import Amos
 from amos.http_api import AmosHTTPServer
 
 if __package__:
-    from .write_workload import MIX, ProjectWrites, WriteTrace
+    from .write_workload import MIX, WriteTrace, project_driver
 else:
-    from write_workload import MIX, ProjectWrites, WriteTrace
-
-SCOPE = {"system": "cogito", "namespace": "load-test"}
-READ = dict(scope=SCOPE, requester="load-test", target_processor="cogito.jev")
+    from write_workload import MIX, WriteTrace, project_driver
 
 
 def project_capacity(service, kinds, calls):
@@ -162,8 +158,10 @@ def seed(
     active_limit=None,
     segment_events=64,
     hot_limit=None,
+    *,
+    driver,
 ):
-    service = Amos(path)
+    service = Amos(path, maintenance_processor_paths=driver.PROCESSORS)
     try:
         for n in range(atoms):
             if n % 100 == 0 and shutil.disk_usage(path.parent).free < 2**30:
@@ -172,7 +170,7 @@ def seed(
                 {
                     "type": "belief",
                     "id": f"item-{n}",
-                    "scope": SCOPE,
+                    "scope": driver.SCOPE,
                     "payload": {
                         "project_ref": f"project-{n % 8}",
                         "claim": f"Project review evidence report {n} "
@@ -189,12 +187,12 @@ def seed(
                     source_type="test",
                     source_ref=f"seed-{i}",
                     payload={"sample": "items " * words},
-                    scope=SCOPE,
+                    scope=driver.SCOPE,
                 )
                 evidence.append(event["evidence"]["evidence_id"])
         if "workspace" in kinds:
             service.commit_memory_transaction(
-                scope=SCOPE,
+                scope=driver.SCOPE,
                 atoms=[
                     {
                         "id": "prompt",
@@ -254,9 +252,7 @@ def seed(
 
 
 def run(args):
-    from cogito.amos import AmosClient, AmosRevisionConflict
-    from cogito.executive.memory import AmosMemory
-
+    driver = project_driver()
     if not __debug__:
         raise ValueError("Benchmark validation requires an interpreter without -O")
     with tempfile.TemporaryDirectory(prefix="amos-load-") as tmp:
@@ -277,6 +273,7 @@ def run(args):
             args.active_limit,
             args.segment_events,
             args.hot_limit,
+            driver=driver,
         )
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
         if args.checkpoint_changes:
@@ -295,8 +292,9 @@ def run(args):
             options["warm_recent"] = True
         if args.native_lsa:
             options["native_lsa"] = True
+        options["maintenance_processor_paths"] = driver.PROCESSORS
         server = AmosHTTPServer(("127.0.0.1", 0), str(path), **options)
-        monitor = Amos(path) if args.sample_seconds or args.settle_seconds else None
+        monitor = Amos(path, maintenance_processor_paths=driver.PROCESSORS) if args.sample_seconds or args.settle_seconds else None
         seed_ids = json.dumps([f"item-{n}" for n in range(args.atoms)])
         samples = []
         post_policy = {}
@@ -330,38 +328,12 @@ def run(args):
         server.RequestHandlerClass = MeteredHandler
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        client = AmosClient(
-            f"http://127.0.0.1:{server.server_port}",
-            timeout=30,
-            amos_checkout=Path(amos.__file__).resolve().parents[2],
-        )
-        memory = AmosMemory(client, namespace="load-test", agent_id="load-test")
-        if args.unpooled_writes:
-            client.pooled_writes = False
-        if args.full_captures:
-            client.compact_captures = False
-        if args.reuse_loaded_project:
-            if not hasattr(client, "reuse_loaded_project"):
-                raise ValueError("requires the paired Jev client with guarded load reuse")
-            client.reuse_loaded_project = True
-        if args.bundle_project_receipt:
-            if not hasattr(client, "bundle_project_receipt"):
-                raise ValueError("requires the paired Jev client with transaction capture support")
-            client.bundle_project_receipt = True
-        if args.compact_project_operations:
-            if not hasattr(client, "compact_project_operations"):
-                raise ValueError("requires the paired Jev operation history reader")
-            client.compact_project_operations = True
-        if args.compact_project_work:
-            if not hasattr(client, "compact_project_work"):
-                raise ValueError("requires the paired Jev project directory reader")
-            client.compact_project_work = True
-        if args.repeat_work_read:
-            client.reuse_project_snapshot = False
+        client = None
         try:
+            client, memory = driver.connect(server.server_port, timeout=30, options=args)
             if args.write_trace and not hasattr(client, "write_operation"):
                 raise ValueError("stage timing requires an instrumented client")
-            writes = ProjectWrites(path, memory, kinds, args)
+            writes = driver.ProjectWrites(path, memory, kinds, args)
             capacity = project_capacity(server.amos, kinds, args.calls)
             if capacity["pressure_expected"] or capacity["catchup_retention_risk"]:
                 warning = ("project retention pressure" if capacity["pressure_expected"]
@@ -369,7 +341,8 @@ def run(args):
                 print(json.dumps({"warning": warning, **capacity}),
                       file=sys.stderr, flush=True)
         except BaseException:
-            client.close()
+            if client is not None:
+                client.close()
             server.shutdown()
             thread.join()
             server.server_close()
@@ -391,7 +364,7 @@ def run(args):
                 source_ref=key,
                 payload={"value": key},
                 actor="load-test",
-                scope=SCOPE,
+                scope=driver.SCOPE,
                 idempotency_key=key,
             )
 
@@ -424,14 +397,14 @@ def run(args):
                     raise TimeoutError("load generator behind")
                 if kind == "exact":
                     ref = f"item-{n % args.atoms}"
-                    data = client.retrieve_atom(ref, **READ)
+                    data = client.retrieve_atom(ref, **driver.READ)
                     if not data["item"]:
                         record["error"] = data["omissions"][0]["reason"]
                     else:
                         assert data["item"]["atom_ref"] == ref
                 elif kind == "batch":
                     refs = [f"item-{i}" for i in range(min(args.atoms, 128))]
-                    data = client.get_canonical_records(atom_ids=refs, heads=[], **READ)
+                    data = client.get_canonical_records(atom_ids=refs, heads=[], **driver.READ)
                     if set(data["items_by_id"]) != set(refs):
                         reasons = {
                             item["reason"]
@@ -443,7 +416,7 @@ def run(args):
                             set(refs) - set(data["items_by_id"])
                         )
                 elif kind == "evidence":
-                    data = client.retrieve_evidence_batch(evidence, **READ)
+                    data = client.retrieve_evidence_batch(evidence, **driver.READ)
                     assert len(data["items"]) == len(evidence)
                     assert all(item["status"] == "found" for item in data["items"])
                     record["packets"].extend(
@@ -454,7 +427,7 @@ def run(args):
                         current_event_ref="prompt",
                         conversation_id="main",
                         token_or_byte_budget={"bytes": 48000},
-                        **READ,
+                        **driver.READ,
                     )
                     assert data["temporal_context"][-1]["atom_ref"] == "prompt"
                 elif kind in {"put", "advance", "save", "lifecycle"}:
@@ -485,7 +458,7 @@ def run(args):
                     record["commit"] = (f"step-{n}", receipt)
                     data = {}
                 elif kind == "packet":
-                    data = client.retrieve(cues=[f"review evidence {n}"], **READ)
+                    data = client.retrieve(cues=[f"review evidence {n}"], **driver.READ)
                     if not data["items"]:
                         record["empty_packets"] = 1
                     assert data["items"]
@@ -507,7 +480,7 @@ def run(args):
                             depth="working_frame",
                             task_context=context,
                             token_budget=4000,
-                            **READ,
+                            **driver.READ,
                         )
 
                     data = frame()
@@ -540,11 +513,11 @@ def run(args):
                                     purpose="review",
                                     depth="focused",
                                     token_budget=4000,
-                                    **READ,
+                                    **driver.READ,
                                 )
                                 assert loaded["units"] and not loaded.get("omissions")
                                 break
-                            except AmosRevisionConflict:
+                            except driver.RevisionConflict:
                                 if attempt == 2:
                                     raise
                                 record["refresh"] = attempt + 1
@@ -737,7 +710,7 @@ def run(args):
             server.shutdown()
             thread.join()
             server.server_close()
-        service = Amos(path)
+        service = Amos(path, maintenance_processor_paths=driver.PROCESSORS)
         try:
             policy = server.memory_policy_worker.status()
             children = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -781,7 +754,7 @@ def run(args):
                         "event_id"
                     )
                     head = service.store.get_memory_head(
-                        scope=SCOPE,
+                        scope=driver.SCOPE,
                         series_kind="project_work",
                         series_id="run-" + key[5:],
                     )
@@ -822,7 +795,7 @@ def run(args):
                 "policy_profile": profile.report() if profile else None,
                 "history": {
                     size: probe(file, bounded=args.bounded_maintenance, pinned=args.pinned_reader,
-                                segments=args.segment_probe)
+                                segments=args.segment_probe, processors=driver.PROCESSORS)
                     for size, file in checkpoints.items()
                 },
                 "windows_ms": {

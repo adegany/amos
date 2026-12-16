@@ -128,7 +128,7 @@ def test_http_v1_endpoints_smoke(tmp_path):
             f"{base}/v1/reference-leases:sync",
             {
                 "profile": "amos.reference-lease-sync.v1",
-                "owner_ref": "cogito:pending-work:http-smoke",
+                "owner_ref": "example:pending-work:http-smoke",
                 "target_refs": ["http_atom", "http_atom"],
                 "scope": {"system": "test"},
                 "replace": True,
@@ -1027,7 +1027,7 @@ def test_http_maintenance_lease_defers_and_then_releases_policy(tmp_path):
             f"{base}/v1/maintenance-leases:acquire",
             {
                 "profile": "amos.maintenance-lease.v1",
-                "owner_ref": "ent:agent:cogito:runtime-boot",
+                "owner_ref": "ent:agent:example:runtime-boot",
                 "reason": "canonical_runtime_boot_recovery",
                 "ttl_seconds": 30,
             },

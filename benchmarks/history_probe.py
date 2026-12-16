@@ -98,14 +98,17 @@ class PhaseRecorder:
 
 
 def probe(checkpoint, *, lanes=("policy", "journal", "model"), pinned=False,
-          bounded=False, segments=False):
+          bounded=False, segments=False, processors=()):
     """Each lane receives its own disposable, byte-identical checkpoint."""
     report = {}
     for lane in lanes:
         with tempfile.TemporaryDirectory(prefix="amos-replay-") as tmp:
             target = Path(tmp) / "copy.db"
             shutil.copyfile(checkpoint, target)
-            with closing(Amos(target)) as service, closing(sqlite3.connect(target)) as reader:
+            with (
+                closing(Amos(target, maintenance_processor_paths=processors)) as service,
+                closing(sqlite3.connect(target)) as reader,
+            ):
                 db = service.store
                 service.policy.online_publication = True
                 if bounded:

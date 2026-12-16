@@ -69,7 +69,7 @@ def test_reasoning_frame_accepts_exact_retrieval_use_feedback(amos):
     frame = amos.compile_memory_frame(
         need="distinctive frame feedback telemetry",
         purpose="verify source-use feedback",
-        requester="agent:cogito",
+        requester="agent:example",
         target_processor="participant-response",
         run_policy=False,
     )
@@ -747,7 +747,7 @@ def test_semantic_scope_is_digest_bound_and_revalidated_on_page_load(amos):
 
 
 def test_scoped_seeds_use_legacy_project_tags_and_keep_linked_context(amos):
-    scoped = {"system": "cogito"}
+    scoped = {"system": "example"}
     for atom in [
         {"id": "bound_result", "type": "semantic", "scope": scoped,
          "payload": {"summary": "Verified sample partition", "project_ref": "project:one"}},
@@ -1167,7 +1167,7 @@ def test_reasoning_contract_has_no_fixed_atom_count_and_schemas_parse():
 
 def test_exact_initiative_source_is_scoped_and_includes_visible_counterevidence(amos):
     query = {'need':'inspect the selected observation','purpose':'check the adopted initiative',
-             'scope':{'system':'cogito'},'run_policy':False,'token_or_byte_budget':{'tokens':6000}}
+             'scope':{'system':'example'},'run_policy':False,'token_or_byte_budget':{'tokens':6000}}
     for ref, body in (
         ('bound', {'summary':'Measured temperature','goal_ref':'goal-one'}),
         ('counter', {'summary':'Second instrument contradicted the measurement'}),

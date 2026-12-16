@@ -1,6 +1,6 @@
 # AMOS journal and project write qualification
 
-14 December 2026 · Isolated `codex/amos-10x` worktrees · AMOS `6019f1e` and Cogito-Jev `998499d`
+14 December 2026 · Isolated `codex/amos-10x` worktrees · AMOS `6019f1e` and client `998499d`
 
 > **Historical trial.** The current writer always produces v2. Use the [upgrade procedure](operations.md#upgrade-an-existing-journal) for existing stores.
 
@@ -41,9 +41,9 @@ The total still grew 91% from the smallest to the largest history, exceeding the
 ## Commit and HTTP behavior
 
 - `--checkpoint-changes N` wakes a [dedicated passive checkpoint worker](../src/amos/workers.py) after successful outer transactions report roughly N row changes across server connections. Row counts only approximate WAL activity. Nested writes contribute once. Aborts send no hint. Wakeups coalesce, a pinned reader can delay progress, and a failed notification cannot turn a committed write into an error. SQLite retains WAL, `synchronous=NORMAL` and automatic checkpoints. There is no early acknowledgment or stronger power-loss guarantee.
-- `--transaction-captures` advertises support on a payload-only canonical head read with normal read effects. Jev must also opt in with `AmosClient(bundle_project_receipt=True)`. For a matching existing project, Jev uses its transition timestamp as the evidence time and predicts the evidence ID. AMOS independently checks the identity against source, payload, timestamp and scope. The [transaction](../src/amos/continuity_service.py) writes the normal keyed transition, the head change and the canonical receipt in order under one SQLite commit. The graph and receipts retain three events. The initial load still commits its feedback. New project creation and standalone captures keep their existing contracts.
+- `--transaction-captures` advertises support on a payload-only canonical head read with normal read effects. The client must also opt in with `AmosClient(bundle_project_receipt=True)`. For a matching existing project, the client uses its transition timestamp as the evidence time and predicts the evidence ID. AMOS independently checks the identity against source, payload, timestamp and scope. The [transaction](../src/amos/continuity_service.py) writes the normal keyed transition, the head change and the canonical receipt in order under one SQLite commit. The graph and receipts retain three events. The initial load still commits its feedback. New project creation and standalone captures keep their existing contracts.
 - When all external learning references are already present in the source list, AMOS uses the normal typed visibility check during preparation and validates again under the writer. Activation of the new lesson and supersession remain part of the head transaction. The original lesson evidence can already exist independently. A stale head, changed visibility, conflicting identity or failed final receipt rolls back the entire bundled write.
-- Missing capability, observation mode or an unsuitable snapshot selects the ordinary client path before sending. After sending a bundle, Jev requires confirmation of both IDs. A lost reply permits a byte-identical keyed retry. A mismatch or downgrade fails closed. Jev can reconstruct a missed local scheduling update from the canonical head.
+- Missing capability, observation mode or an unsuitable snapshot selects the ordinary client path before sending. After sending a bundle, the client requires confirmation of both IDs. A lost reply permits a byte-identical keyed retry. A mismatch or downgrade fails closed. The client can reconstruct a missed local scheduling update from the canonical head.
 
 ## Project saves and checkpoint cost
 
@@ -57,7 +57,7 @@ Five settings ran in the order below and again in reverse. Each [instrumented co
 | All three | combined1 / 2 | 14.61 / 10.97 | 22.39 / 14.27 | 1.88 / 0.80 |
 | Partitioning + bundled receipts | bundle1 / 2 | 11.86 / 12.19 | 15.60 / 19.01 | 4.42 / 4.60 |
 
-Bundling removed one request and one AMOS SQLite commit from each ordinary save, taking both counts from three to two. The first save also looked up the definition. The 60 saves with learning in each run went from six to four HTTP requests and five to four AMOS SQLite commits. Counts exclude Jev's local scheduling projection, whose latency is included in the save. The trial setup kept guarded load reuse enabled.
+Bundling removed one request and one AMOS SQLite commit from each ordinary save, taking both counts from three to two. The first save also looked up the definition. The 60 saves with learning in each run went from six to four HTTP requests and five to four AMOS SQLite commits. Counts exclude the client's local scheduling projection, whose latency is included in the save. The trial setup kept guarded load reuse enabled.
 
 An initial [checkpoint comparison](../benchmarks/results/journal-partitions/checkpoint-sweep.json) used the Python solver and 1,200 requests per setting at 30/s. The 128, 256 and 512 row triggers attempted 390, 217 and 115 checkpoints. Save commit p95 fell from 4.15 ms to 0.70, 0.87 and 0.99 ms. Save p95 was 12.64 ms without early checkpoints and 13.92, 12.68 and 12.60 ms with them. We selected 256 as a middle setting to test, with no claim it is optimal. Lower commit times alone did not consistently improve complete saves. The triggers leave ordinary automatic checkpoints active.
 
@@ -81,23 +81,21 @@ Both 100/s runs stopped after three consecutive five-second samples exceeded the
 
 All checks used generated data, loopback servers on disposable ports and temporary files. Both repositories stayed on `codex/amos-10x`. No live service configuration, production database or main checkout was changed. The benchmarks ran at reduced scheduling priority on a shared host. The early experiments overlapped. The final endurance workloads ran one at a time from frozen sources. Some project probes and regression tests shared the host during the final 100/s run. Hardware and filesystem contention limit causal claims.
 
-The [verification record](../benchmarks/results/journal-partitions/verification.json) covers the AMOS suite, selected Jev suites and recall parity. Tests include process exit on either side of journal publication and the project commit, interrupted verification, a pinned WAL reader, ownership retirement, a corrupted leaf and manifest, stale and hidden data, conflicting keys, ambiguous references, a failed last insert, a lost HTTP response, a server downgrade, and Jev rebuilding its scheduling index after a missed update. The [rollback probe](../benchmarks/results/journal-partitions/rollback-pins.json) restored an independent backup. The preceding side-branch AMOS reader and writer at `11cc385` opened the newer journal, verified a post-backup write, appended a new event and compacted. The current writer verified the result and checked that shared pins were released. This exercised a previous v2 reader. A v1-only reader cannot read these archives.
+The [verification record](../benchmarks/results/journal-partitions/verification.json) covers the AMOS suite, selected client suites and recall parity. Tests include process exit on either side of journal publication and the project commit, interrupted verification, a pinned WAL reader, ownership retirement, a corrupted leaf and manifest, stale and hidden data, conflicting keys, ambiguous references, a failed last insert, a lost HTTP response, a server downgrade, and the client rebuilding its scheduling index after a missed update. The [rollback probe](../benchmarks/results/journal-partitions/rollback-pins.json) restored an independent backup. The preceding side-branch AMOS reader and writer at `11cc385` opened the newer journal, verified a post-backup write, appended a new event and compacted. The current writer verified the result and checked that shared pins were released. This exercised a previous v2 reader. A v1-only reader cannot read these archives.
 
-For a side-branch rollback, stop new bundled saves, reconcile any in-flight keyed requests with the supporting server and disable Jev bundling. Then disable the new server options. The v2 writer can keep the ownership table and trigger. Preserve the current database and WAL. Rolling back to the independent backup alone would discard newer writes.
+For a side-branch rollback, stop new bundled saves, reconcile any in-flight keyed requests with the supporting server and disable client bundling. Then disable the new server options. The v2 writer can keep the ownership table and trigger. Preserve the current database and WAL. Rolling back to the independent backup alone would discard newer writes.
 
 ### Reproducing the workloads
 
-From the AMOS side branch with its paired Jev worktree alongside, run in Bash with CPython 3.12, headers and a C compiler. Only the temporary copy uses the native solver. The three new server options and Jev bundling all default off.
+From the AMOS side branch with the [client checkout](../benchmarks/README.md#project-workloads) in `CLIENT_ROOT`, run in Bash with CPython 3.12, headers and a C compiler. Only the temporary copy uses the native solver. The three new server options and client bundling all default off.
 
 ```bash
 export TMPDIR="$(mktemp -d)"
-export COGITO_AMOS_CHECKOUT="$PWD"
-export PYTHONPATH="$PWD/src:$PWD/../cogito-jev/src"
+export PYTHONPATH="$PWD/src:$PWD/benchmarks:$CLIENT_ROOT/src:$CLIENT_ROOT/benchmarks"
 python -B benchmarks/partition_probe.py --archived-mib 264
 python -B benchmarks/write_probe.py --case transitions --checkpoint-changes 256
 python -B benchmarks/native_probe.py --prepare "$TMPDIR/native"
-export COGITO_AMOS_CHECKOUT="$TMPDIR/native"
-export PYTHONPATH="$TMPDIR/native/src:$PWD/../cogito-jev/src"
+export PYTHONPATH="$TMPDIR/native/src:$PWD/benchmarks:$CLIENT_ROOT/src:$CLIENT_ROOT/benchmarks"
 base=(--atoms 80 --words 64 --clients 4 --mix exact,capture,put,transition,advance,save
       --sample-seconds 5 --bounded-maintenance --pace-model --reuse-loaded-project
       --native-lsa --trace-policy --settle-seconds 30)

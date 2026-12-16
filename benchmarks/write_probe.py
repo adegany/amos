@@ -16,13 +16,13 @@ from pathlib import Path
 
 import amos
 from amos.http_api import AmosHTTPServer
-from cogito.amos import AmosClient
-from cogito.executive.memory import AmosMemory
 
 if __package__:
-    from .project_load import SCOPE, seed
+    from .project_load import seed
+    from .write_workload import project_driver
 else:
-    from project_load import SCOPE, seed
+    from project_load import seed
+    from write_workload import project_driver
 
 
 def stats(values):
@@ -36,6 +36,7 @@ def stats(values):
 
 
 def run(args):
+    driver = project_driver()
     if not __debug__:
         raise ValueError("Validation requires an interpreter without -O")
     results = defaultdict(list)
@@ -48,28 +49,25 @@ def run(args):
                 raise RuntimeError("Temporary disk stop limit")
 
         check_space()
-        seed(path, 80, 64, ("capture", "transition"), False)
+        seed(path, 80, 64, ("capture", "transition"), False, driver=driver)
         options = {"checkpoint_every": args.checkpoint_every} if args.checkpoint_every else {}
         if args.checkpoint_changes:
             options["checkpoint_changes"] = args.checkpoint_changes
+        options["maintenance_processor_paths"] = driver.PROCESSORS
         with AmosHTTPServer(("127.0.0.1", 0), str(path), **options) as server:
             if args.transport != "default":
                 handler = server.RequestHandlerClass
                 handler.disable_nagle_algorithm = args.transport == "nodelay"
                 handler.wbufsize = 8192 if args.transport == "buffered" else 0
+            client, memory = driver.connect(server.server_port, timeout=5)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            client = AmosClient(
-                f"http://127.0.0.1:{server.server_port}",
-                amos_checkout=Path(amos.__file__).resolve().parents[2], timeout=5,
-            )
-            memory = AmosMemory(client, namespace="load-test", agent_id="load-test")
             store = server.amos.store
             persistent = http.client.HTTPConnection(*server.server_address, timeout=5)
             try:
                 def head(project):
                     return store.get_memory_head(
-                        scope=SCOPE, series_kind="project_work", series_id=project
+                        scope=driver.SCOPE, series_kind="project_work", series_id=project
                     )
 
                 prior = {}
@@ -80,8 +78,7 @@ def run(args):
                     ref = head("one")["head_ref"]
                     body = json.dumps(dict(
                         profile="amos.canonical-record-batch.v1", payload_only=True,
-                        scope=SCOPE, atom_ids=[ref], heads=[], requester="load-test",
-                        target_processor="cogito.jev", include_archived=True,
+                        **driver.READ, atom_ids=[ref], heads=[], include_archived=True,
                         include_low_health=True, include_conflicts=False,
                         include_superseded=True,
                     )).encode()
@@ -133,7 +130,7 @@ def run(args):
                         else:
                             capture = server.amos.capture_event if kind.startswith("direct") else client.capture_event
                             opts = dict(source_type="test", actor="load-test", source_ref=key,
-                                        scope=SCOPE, idempotency_key=key, payload=payload,
+                                        scope=driver.SCOPE, idempotency_key=key, payload=payload,
                                         compact_receipt=kind.endswith("compact"))
                             start = time.perf_counter_ns()
                             result = capture(**opts)
@@ -149,7 +146,7 @@ def run(args):
                 client.close()
                 server.shutdown()
                 thread.join()
-        with closing(amos.Amos(path)) as reopened:
+        with closing(amos.Amos(path, maintenance_processor_paths=driver.PROCESSORS)) as reopened:
             assert reopened.verify_replay()["status"] == "ok"
             assert reopened.verify_journal_chain()["status"] == "ok"
             return {

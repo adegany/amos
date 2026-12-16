@@ -54,30 +54,30 @@ exercise conflicting keys, aborted commits and recovery after process exit.
 
 ### Compact projects are a client format
 
-A client can store immutable evidence pages and reference them from a small
-project head. The paired Cogito-Jev release enables four `amos_project_writes`
-settings. They illustrate one client's use of the AMOS transaction contract.
+A client can keep a project head small by moving older operation results or
+large work directories to immutable evidence pages. It stores the root
+references and digests in the head. On an eligible update the client sends
+only the changed pages, the expected head revision and the new head.
+AMOS verifies evidence identity and visibility, checks the expected revision
+and commits the pages, head and requested receipts together.
 
-| Jev setting | What changes on an eligible save |
-| --- | --- |
-| `reuse_loaded_project` | Reuses the loaded project under a version, visibility and digest check. |
-| `bundle_project_receipt` | Commits transition evidence, the new head and its receipt together. |
-| `compact_project_operations` | Uses `operation_history` to locate immutable pages of prior results. |
-| `compact_project_work` | At 128 combined work and run references, stores a verified base and changes in `execution_directory`. |
-
-Either compact layout implies bundled receipts. Jev converts existing
-projects on eligible saves. A directory change beyond 32 distinct keys or
-4,096 encoded bytes writes a new base. The server advertises the required
-capabilities on ordinary exact reads. `--transaction-captures` alone cannot
-convert a client's records.
-
-AMOS validates and commits the evidence with the guarded head. Jev chooses the
-layout, checks page identity and reconstructs the maps. An exact raw atom can
-therefore look different from the project a user sees. Keep compatible readers
-for historical revisions and preserve the referenced evidence. Disabling
-compact writes leaves earlier revisions in their original format. See the
+The client chooses the layout, decides when to create a new base and
+reconstructs the complete record. Changing server flags does not convert
+stored projects. Preserve the pages and compatible readers for historical
+revisions, even after disabling compact writes. The
 [operation history](amos-project-operations.md#what-changed) and
-[directory](amos-project-directory.md#why-the-size-of-a-project-mattered) studies.
+[directory](amos-project-directory.md#why-the-size-of-a-project-mattered)
+studies document one workload's choices and measurements.
+
+### Host-specific semantics
+
+The default service indexes payload values and applies the configured AMOS
+lifecycle policy. An optional [memory adapter](developer-guide.md#host-memory-adapters)
+supplies search projections and domain rules through a trusted startup
+processor. Request connections and scheduled workers use the same configuration.
+The adapter runs locally. It receives no database connection and adds no
+client round trips. AMOS owns authorization, transaction boundaries, revision
+checks and journal replay.
 
 ## How a read becomes context
 
@@ -103,8 +103,8 @@ a reader finish a coherent response while canonical writes continue.
   transcript independently of ranking.
 
 For `skill_discovery`, the packet request supports matching each cue against
-skill content, penalizing applicability exclusions and following typed skill
-relationships. Payload filters can constrain the initial candidates or the
+skill content and following typed relationships. An adapter can identify
+exclusion phrases and eligible `rel:part_of` links. Payload filters can constrain the initial candidates or the
 final results after graph activation.
 
 `operational_recall` uses active memory. `deliberation` adds proposals and

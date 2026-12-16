@@ -850,7 +850,7 @@ POST /v1/packets:retrieve
   accepts optional result_payload_filter fields after graph activation, so
   helper nodes can activate an eligible result without consuming a packet slot
   supports retrieval_mode skill_discovery for per-cue MaxSim ranking,
-  applicability-exclusion penalties, and typed skill-graph traversal
+  adapter-supplied exclusion penalties, and typed skill-graph traversal
   queues a background policy tick when run_policy is true
 
 POST /v1/atoms:get

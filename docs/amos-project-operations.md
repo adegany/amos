@@ -1,6 +1,6 @@
 # Project saves with growing operation histories
 
-14 December 2026 · Local `codex/amos-10x` branches · AMOS `a08d225` and Cogito-Jev `f0e58ba`
+14 December 2026 · Local `codex/amos-10x` branches · AMOS `a08d225` and client `f0e58ba`
 
 > **Historical trial.** See the [guarded write contract](developer-guide.md#atomic-writes-and-retries) for current capability checks.
 
@@ -10,22 +10,22 @@ The [active-project follow-up](amos-project-directory.md) measures completed tas
 
 ## What changed
 
-A Jev project keeps the outcomes of earlier requests so a retry can return a stored result. Every saved revision previously carried those results in `project_state.operations`. The [architecture review](amos-architecture-review.md) found that, with 1,024 prior results, indexing the next revision could take longer than all database work combined.
+In this workload, a project keeps the outcomes of earlier requests so a retry can return a stored result. Every saved revision previously carried those results in `project_state.operations`. The [architecture review](amos-architecture-review.md) found that, with 1,024 prior results, indexing the next revision could take longer than all database work combined.
 
-On an eligible save, Jev now replaces the inline ledger with an `operation_history` descriptor containing the root evidence ID, digest and count. Each immutable page identifies its project, owner, scope, format and key prefix. A lookup follows one path using a digest of the operation key. A leaf holds up to 64 results or 16 KiB of encoded entries. A single larger result stays intact and remains subject to the normal request and response limits. An append replaces the changed leaf and its ancestors, including any newly split branches. Unchanged saves carry the old descriptor and create no pages. Each prior head retains its own root.
+On an eligible save, the client now replaces the inline ledger with an `operation_history` descriptor containing the root evidence ID, digest and count. Each immutable page identifies its project, owner, scope, format and key prefix. A lookup follows one path using a digest of the operation key. A leaf holds up to 64 results or 16 KiB of encoded entries. A single larger result stays intact and remains subject to the normal request and response limits. An append replaces the changed leaf and its ancestors, including any newly split branches. Unchanged saves carry the old descriptor and create no pages. Each prior head retains its own root.
 
-The paired implementation is in Jev's `src/cogito/projects/operation_history.py`, `records.py`, `src/cogito/executive/memory.py` and `src/cogito/amos.py`. The [AMOS transaction](../src/amos/continuity_service.py) verifies canonical page identities and actor visibility, checks both reference namespaces under the writer, and commits the new pages with the guarded head, transition evidence, learning updates and receipt. Jev checks the returned page IDs. A missing page, wrong owner, changed result, mismatched digest or failed head comparison stops the affected operation. Retries use the original operation and argument digests. A missed response does not authorize another effect.
+The client owns operation history, record encoding and retry handling. The [AMOS transaction](../src/amos/continuity_service.py) verifies canonical page identities and actor visibility, checks both reference namespaces under the writer, and commits the new pages with the guarded head, transition evidence, learning updates and receipt. The client checks the returned page IDs. A missing page, wrong owner, changed result, mismatched digest or failed head comparison stops the affected operation. Retries use the original operation and argument digests. A missed response does not authorize another effect.
 
 ### Cleanup and checks
 
 - AMOS now encodes and validates each new page once for storage and uses the insert's row count to detect a skipped insert. The guarded retry path reuses the request digest and the stored idempotency record. Supersession updates the service-owned successor directly. Graph projection resolves only references a relationship actually cites.
 - Connection and heavy-request admission use one priority and timeout implementation with separate capacity limits. The journal distinguishes a missing chunk from an oversized one in one bounded read. It still checks inherited data before publication. Obsolete experiment branches and unused imports were removed.
-- Jev reads a project's configuration and definition once per save. Operation retries, action recovery and discussion requests share one lookup. Prepared page hashes use the existing canonical JSON format without repeatedly converting plain records. Cold export reads pages level by level in bounded exact batches.
+- The client reads a project's configuration and definition once per save. Operation retries, action recovery and discussion requests share one lookup. Prepared page hashes use the existing canonical JSON format without repeatedly converting plain records. Cold export reads pages level by level in bounded exact batches.
 - Model building consumes grouped documents directly and counts document frequencies without building a second set of document IDs per term. The obsolete matrix-only worker entry was removed. The [model comparison](../benchmarks/results/project-operations/model-cleanup.json) found matching outputs for 32 cases and a 12,000-document fixture. Across five builds of that fixture, median time was 330.92 ms before and 292.40 ms after. Peak process memory was 62.8 and 52.3 MiB. Both measurements ran during a separate stress test on a shared host.
 
 ## Save costs by project size
 
-The [size probe](../benchmarks/project_size_probe.py) uses one caller, a generated project, 80 seed atoms and loopback HTTP. Each trial starts from the same kind of inline revision. Conversion time includes the first full read and save and is reported separately. Four warmups precede 60 timed load-and-save operations at each size. In the append trials each warmup and measured save also checks a new request ID and records the result. The endpoint, journal partition, model, feedback and actor scope are held constant within each pair. These are local latency measurements.
+The [client size probe](../benchmarks/README.md#project-workloads) uses one caller, a generated project, 80 seed atoms and loopback HTTP. Each trial starts from the same kind of inline revision. Conversion time includes the first full read and save and is reported separately. Four warmups precede 60 timed load-and-save operations at each size. In the append trials each warmup and measured save also checks a new request ID and records the result. The endpoint, journal partition, model, feedback and actor scope are held constant within each pair. These are local latency measurements.
 
 Each cell gives the ascending and descending runs, in that order. Times include the caller's reads and the confirmed write.
 
@@ -85,7 +85,7 @@ The first and last complete 15-minute windows had save p95 of 20.78 and 23.41 ms
 
 ### Regression evidence
 
-The [cleaned build](../benchmarks/results/project-operations/verification-cleanup.json) passed all 452 AMOS tests and 1,352 selected Jev tests in 70 files. Applying the Jev changes from `36caaa0..f0e58ba` to a disposable archive of `e419a4f` yielded 1,357 passes in those files. Generic recall matched AMOS `3c0c326` on 20 cases and 22 pages. Ruff checks for Python errors, undefined and unused names and loop variable capture passed for AMOS source, tests, benchmarks and the changed Jev Python files.
+The [cleaned build](../benchmarks/results/project-operations/verification-cleanup.json) passed all 452 AMOS tests and 1,352 selected client tests in 70 files. Applying the client changes from `36caaa0..f0e58ba` to a disposable archive of `e419a4f` yielded 1,357 passes in those files. Generic recall matched AMOS `3c0c326` on 20 cases and 22 pages. Ruff checks for Python errors, undefined and unused names and loop variable capture passed for AMOS source, tests, benchmarks and the changed client Python files.
 
 Recovery tests cover stale heads, changed inputs, missing and tampered pages, scope and actor isolation, interrupted inserts, process exits on both sides of commit, lost responses, rebuilding the local scheduling index, compaction, restore and historical exports. The paired workflow also tested learning and deduplicated notification delivery. The [initial tests](../benchmarks/results/project-operations/verification-ops.json) preceded the cleanup.
 
@@ -104,9 +104,9 @@ The active project objective remains searchable. A focused test found the target
 Use the paired branch revisions and the isolated setup in the [journal report](amos-journal-partitions.md#reproducing-the-workloads). Before switching to the temporary native solver copy, run each size probe with and without `--compact`, then repeat the pair with `--reverse`. Use fresh generated fixtures for every command.
 
 ```bash
-nice -n 17 python -B benchmarks/project_size_probe.py --samples 60 --compact
-nice -n 17 python -B benchmarks/project_size_probe.py --samples 60 --compact --append
-nice -n 17 python -B benchmarks/project_size_probe.py --samples 40 --compact --vary-completed-work
+nice -n 17 python -B "$CLIENT_ROOT/benchmarks/project_size_probe.py" --samples 60 --compact
+nice -n 17 python -B "$CLIENT_ROOT/benchmarks/project_size_probe.py" --samples 60 --compact --append
+nice -n 17 python -B "$CLIENT_ROOT/benchmarks/project_size_probe.py" --samples 40 --compact --vary-completed-work
 ```
 
 For the mixed comparison use the temporary native solver copy and the Bash arrays from the journal report. Repeat the short trial without `--compact-project-operations` for its inline control. Keep the original stop rules enabled.

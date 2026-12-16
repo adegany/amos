@@ -12,6 +12,7 @@ import inspect
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
+from .adapter import MemoryAdapter
 from .errors import ValidationError
 from .schemas import SCHEMA_VERSION, digest, normalize_relation, stable_id, utc_now
 from .smp import SemanticMaintenanceProcessor
@@ -278,12 +279,27 @@ class ProcessorRegistry:
 
     def __init__(self, processors: Sequence[MaintenanceProcessor] | None = None):
         self._processors: dict[str, MaintenanceProcessor] = {}
+        self._adapter_bound = False
         for processor in processors or []:
             self.register(processor)
 
     def register(self, processor: MaintenanceProcessor) -> None:
         _validate_processor(processor)
+        previous = self._processors.get(processor.processor_id)
+        adapter = getattr(processor, "memory_adapter", None)
+        if self._adapter_bound and adapter is not getattr(previous, "memory_adapter", None):
+            raise ValidationError("memory adapters must be configured at startup")
         self._processors[processor.processor_id] = processor
+
+    def bind_memory_adapter(self) -> MemoryAdapter:
+        adapters = [
+            adapter for processor in self._processors.values()
+            if (adapter := getattr(processor, "memory_adapter", None)) is not None
+        ]
+        if len(adapters) > 1 or (adapters and not isinstance(adapters[0], MemoryAdapter)):
+            raise ValidationError("configure at most one MemoryAdapter per service")
+        self._adapter_bound = True
+        return adapters[0] if adapters else MemoryAdapter()
 
     def get(self, processor_id: str) -> MaintenanceProcessor | None:
         return self._processors.get(processor_id)

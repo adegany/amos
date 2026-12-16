@@ -8,7 +8,7 @@
 
 ## Revisions and isolation
 
-| Pair | AMOS | Cogito-Jev |
+| Pair | AMOS | Client |
 |---|---|---|
 | Original control | `3c0c326` | `36caaa0` |
 | Previous side branch | `74dbbfe` | `29d94a0` |
@@ -19,10 +19,10 @@ Both worktrees are on `codex/amos-10x`. The tests used archived sources for cont
 ## What changed
 
 - AMOS enables `TCP_NODELAY` on accepted HTTP sockets. The [transport comparison](../benchmarks/write_probe.py) alternated fresh and reused connections to the same exact work record. Reused response body p95 fell from 41.47 ms with split writes to 0.054, 0.053 and 0.066 ms across three runs with the new setting. An 8 KiB buffer also met the 1 ms goal. Socket configuration preserves normal response handling, including I/O timeouts. The server can close selected routes through `CLOSE_AFTER_PATHS`.
-- Jev uses a separate four-connection pool for keyed captures and receipt-producing transactions. The calls inside a project commit share a request ID and deadline, including pool waits and retries. Partial replies discard the connection. A transport retry sends the same bytes and key. A timeout leaves the outcome uncertain and the caller can reconcile by replaying the original operation.
-- Jev reuses a project snapshot during commit when the server advertises support and the client, principal, scope, series, reference and version match. AMOS checks visibility and payload digest against the row selected by the final head compare-and-swap. It records exact-read feedback in the same transaction. The client falls back to its regular exact read on uncertainty. Traced saves at p95 used seven HTTP exchanges versus eight with reuse disabled. This alone produced no clear total p95 gain.
+- The client uses a separate four-connection pool for keyed captures and receipt-producing transactions. The calls inside a project commit share a request ID and deadline, including pool waits and retries. Partial replies discard the connection. A transport retry sends the same bytes and key. A timeout leaves the outcome uncertain and the caller can reconcile by replaying the original operation.
+- The client reuses a project snapshot during commit when the server advertises support and the client, principal, scope, series, reference and version match. AMOS checks visibility and payload digest against the row selected by the final head compare-and-swap. It records exact-read feedback in the same transaction. The client falls back to its regular exact read on uncertainty. Traced saves at p95 used seven HTTP exchanges versus eight with reuse disabled. This alone produced no clear total p95 gain.
 - The server prepares canonical capture bytes and request hashes before writer admission, reuses serialized data for journal and evidence insertion, and indexes each successor once when its model is unchanged. The transaction retries preparation under the writer if the model changed. Both linked events, projections, durable receipts and the head still commit atomically.
-- Callers needing only the evidence ID can send `X-AMOS-Capture-Receipt: amos.capture-receipt.v1`. This small response also supplies the event ID, checksum and revision. Jev requests it for `AmosMemory.put`. The format stays outside the mutation digest. An older server can return a full response. A full retry can recover the original response from a retained event. Once the event is pruned the existing compact-reference contract applies.
+- Callers needing only the evidence ID can send `X-AMOS-Capture-Receipt: amos.capture-receipt.v1`. This small response also supplies the event ID, checksum and revision. The client requests it for `AmosMemory.put`. The format stays outside the mutation digest. An older server can return a full response. A full retry can recover the original response from a retained event. Once the event is pruned the existing compact-reference contract applies.
 - An **optional** early checkpoint worker uses PASSIVE on a dedicated connection. Set `--checkpoint-every 20` on an isolated server to try it. It coalesces writer admissions and reports attempts, incomplete work and errors in capacity health. The default is off. It improved some tails but increased I/O frequency and did not fix sustained maintenance debt.
 
 ## Measurements
@@ -31,7 +31,7 @@ Both worktrees are on `codex/amos-10x`. The tests used archived sources for cont
 
 The [warm probe](../benchmarks/write_probe.py) alternated a new project with the next revision of one existing project. It used 80 beliefs, 64 observation words, a rebuilt model, three warmups and one caller with the expected head in hand. Two of 3,000 revised updates exceeded 35 ms, versus all 3,000 on the previous branch. Every version check, journal check and replay passed. The previous warm control ran as an inline version of this probe.
 
-The [scheduled test](../benchmarks/project_load.py) used four client threads and a fixed six-operation mix. All rates below are logical operations per second, including reads. Latency starts at scheduled arrival and includes client queueing, retries and decoding. The full save exercises `ProjectRecords.load` and `commit`, a private Jev workflow index, staged evidence and a learning change every fifth version. It uses synthetic project state without external work or live account data.
+The [scheduled test](../benchmarks/project_load.py) used four client threads and a fixed six-operation mix. All rates below are logical operations per second, including reads. Latency starts at scheduled arrival and includes client queueing, retries and decoding. The full save exercises `ProjectRecords.load` and `commit`, a private client workflow index, staged evidence and a learning change every fifth version. It uses synthetic project state without external work or live account data.
 
 At 30 offered/s for 1,200 operations, each row below has 200 observations per build. Values are nearest-rank p95 in milliseconds. The last column uses the optional early checkpoint worker.
 
@@ -39,16 +39,16 @@ At 30 offered/s for 1,200 operations, each row below has 200 observations per bu
 |---|---:|---:|---:|---:|
 | Exact read | 5.308 | 2.260 | 2.958 | 2.926 |
 | Full evidence capture | 1.879 | 1.855 | 1.687 | 1.821 |
-| Jev evidence put | 1.818 | 3.669 | 1.708 | 1.768 |
+| Client evidence put | 1.818 | 3.669 | 1.708 | 1.768 |
 | Create project | 13.015 | 8.083 | 4.707 | 4.401 |
 | Advance project | 16.501 | 48.754 | 8.875 | 6.210 |
 | Full project save | 32.415 | 154.444 | 17.294 | 14.587 |
 
-All four runs verified 1,000 writes after reopening. The previous branch completed 29.91/s. The others reached 30/s. Exact-read p99 rose from 2.54 ms on the previous branch to 5.74 ms by default. Jev put p99 was 6.13 ms versus the original 2.02 ms. These are open regressions. Other isolated tests overlapped some runs on this shared host, and these short samples cannot establish stable tail performance.
+All four runs verified 1,000 writes after reopening. The previous branch completed 29.91/s. The others reached 30/s. Exact-read p99 rose from 2.54 ms on the previous branch to 5.74 ms by default. Client put p99 was 6.13 ms versus the original 2.02 ms. These are open regressions. Other isolated tests overlapped some runs on this shared host, and these short samples cannot establish stable tail performance.
 
 ### Capture size
 
-For 240 Jev puts with 64 KiB values at 50/s, p95 went from **12.072 ms on the previous side branch to 2.806 ms on the revision**. With compact responses switched off on the revised build it was 11.048 ms. Total response bodies dropped from 31,849,571 to 95,741 bytes. The evidence and its journal entry remain available.
+For 240 client puts with 64 KiB values at 50/s, p95 went from **12.072 ms on the previous side branch to 2.806 ms on the revision**. With compact responses switched off on the revised build it was 11.048 ms. Total response bodies dropped from 31,849,571 to 95,741 bytes. The evidence and its journal entry remain available.
 
 | 64 KiB trial | Client and server CPU seconds | Total foreground writer hold (ms) | Sampled peak WAL bytes |
 |---|---:|---:|---:|
@@ -72,7 +72,7 @@ Each run scheduled 6,000 operations, with 1,000 per class. The 30/s runs (`lower
 | Revised default | 60 | 60.00 | 8.23 | 9.77 | 14.66 | 0 |
 | Revised with early checkpoints | 60 | 60.00 | 4.51 | 5.90 | 13.51 | 0 |
 
-**All five runs verified 5,000 writes each after reopening.** The journal and replay were consistent in every run. Each revised trial also retained all 1,000 tracked feedback IDs. At 60/s the revised default delivered exact reads in 2.44 ms, full captures in 1.64 ms and Jev puts in 1.53 ms at p95. Advance and full-save p99 were 18.70 and 22.41 ms.
+**All five runs verified 5,000 writes each after reopening.** The journal and replay were consistent in every run. Each revised trial also retained all 1,000 tracked feedback IDs. At 60/s the revised default delivered exact reads in 2.44 ms, full captures in 1.64 ms and client puts in 1.53 ms at p95. Advance and full-save p99 were 18.70 and 22.41 ms.
 
 **Neither original run qualifies as a baseline.** The original finished with zero latent vectors in both runs. Its median advance took about 12–13 ms, but stalls pushed p95 into seconds. In original AMOS `3c0c326`, `_flush_deferred_writes` can skip both hot cache and feedback persistence when a writer is busy. That matches the missing IDs, although the trials did not trace individual skips. The [side branch](../src/amos/store.py) retains feedback independently of cache admission. The [pair checker](../benchmarks/check_load.py) withholds speedup ratios when either run fails qualification. It checks the scheduled counts per class and requires a verification record for every write.
 
@@ -93,24 +93,24 @@ At 300/s, 1,126 ms of the slowest 1,189 ms save elapsed before a client thread s
 
 ## Correctness and rollback
 
-The final AMOS suite passed **356 tests**. The broad Jev run passed **4,028**, with two skips, one expected failure and one deselection. The excluded calendar test invokes a hard-coded production interpreter. The broad run started before the last client changes. The final paired client and project subset passed **155 tests**.
+The final AMOS suite passed **356 tests**. The broad client run passed **4,028**, with two skips, one expected failure and one deselection. The excluded calendar test invokes a hard-coded production interpreter. The broad run started before the last client changes. The final paired client and project subset passed **155 tests**.
 
 The tests cover abrupt process exit immediately before and after commit, lost and partial replies, slow responses, stale pooled sockets, conflicting and duplicate keys, competing advances, model publication during preparation, changed or revoked prior work, archived records, Unicode and numeric serialization, feedback recovery and pinned readers during checkpointing.
 
 A separate rollback exercise created new receipts, compacted the journal and idempotency records, and restored an independent SQLite backup. It ran the previous pair, both mixed-version pairs, then the new pair again. Each stage replayed the same evidence and first transition, advanced the project once and checked journal and replay integrity. The final graph revision was 13. This exercise covers rollback to the previous side branch on a synthetic database. A production-size migration and restoration rehearsal remains outstanding.
 
-For isolated rollback, stop issuing new trials and keep the database and WAL together. Disable the checkpoint experiment with `--checkpoint-every 0`. Jev accepts `pooled_writes=False`, `compact_captures=False` and `reuse_project_snapshot=False` independently. Reproducing the original server switches for successor indexing and compact nested captures requires the historical revision. The branch now reuses the prepared index and captures a compact receipt directly. For code rollback use fresh checkouts of the previous pair and a verified backup copy. Reconcile uncertain results using the same keys and original payloads.
+For isolated rollback, stop issuing new trials and keep the database and WAL together. Disable the checkpoint experiment with `--checkpoint-every 0`. The client accepts `pooled_writes=False`, `compact_captures=False` and `reuse_project_snapshot=False` independently. Reproducing the original server switches for successor indexing and compact nested captures requires the historical revision. The branch now reuses the prepared index and captures a compact receipt directly. For code rollback use fresh checkouts of the previous pair and a verified backup copy. Reconcile uncertain results using the same keys and original payloads.
 
 ## Reproduce
 
 [Recorded trials](../benchmarks/results/write-latency/) contain aggregate timing and verification data. `mix-original` and `mix-prev` are the short controls. `write-final-*` uses the revised default or explicitly configured worker. `tail-*` and `probe-*` are serial probes. `paired-new-*` includes intermediate diagnostics on the write branch, before the final request digest and checkpoint worker changes. Earlier JSON files may omit options subsequently introduced with disabled defaults.
 
-From the AMOS checkout, with the paired Jev worktree alongside it, use the following commands. They only create disposable fixtures. To run the controls, export each pinned revision’s `src` tree into separate temporary directories and point `COGITO_AMOS_CHECKOUT` and `PYTHONPATH` at that pair while retaining this benchmark driver.
+From the AMOS checkout, with the [client checkout](../benchmarks/README.md#project-workloads) in `CLIENT_ROOT`, use the following commands. They only create disposable fixtures. To run the controls, export each pinned revision’s `src` tree into separate temporary directories and point `PYTHONPATH` at that pair while retaining this benchmark driver.
 
 ```bash
 set -eu
 export PYTHONDONTWRITEBYTECODE=1
-export COGITO_AMOS_CHECKOUT="$PWD" PYTHONPATH="$PWD/src:$PWD/../cogito-jev/src"
+export PYTHONPATH="$PWD/src:$PWD/benchmarks:$CLIENT_ROOT/src:$CLIENT_ROOT/benchmarks"
 nice -n 15 python -B benchmarks/write_probe.py --case transitions
 nice -n 15 python -B benchmarks/write_probe.py --case transport
 nice -n 15 python -B benchmarks/write_probe.py --case captures --value-bytes 65536 --samples 100

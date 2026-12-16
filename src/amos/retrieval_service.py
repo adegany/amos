@@ -101,6 +101,7 @@ class RetrievalService:
         self.store = store
         self.smp = smp
         self._mark_foreground_activity = access._mark_foreground_activity
+        self._skill_part_of = indexes.adapter.skill_part_of
         self._attach_search_index = indexes._attach_search_index
         self._atom_search_index = indexes._atom_search_index
         self._sync_smp_vector_model = indexes._sync_smp_vector_model
@@ -1615,26 +1616,15 @@ class RetrievalService:
             relation = str(edge.get("relation") or "")
             relation_weight = self._edge_relation_activation_weight(relation)
             if retrieval_mode == "skill_discovery":
-                source_payload = atoms_by_ref[source].get("payload")
-                target_payload = atoms_by_ref[target].get("payload")
-                source_role = (
-                    str(source_payload.get("semantic_role") or "")
-                    if isinstance(source_payload, Mapping)
-                    else ""
-                )
-                target_role = (
-                    str(target_payload.get("semantic_role") or "")
-                    if isinstance(target_payload, Mapping)
-                    else ""
-                )
                 if relation in {"rel:has_capability", "rel:supports"}:
                     relation_weight = 0.95
                 elif relation == "rel:applies_to":
                     relation_weight = 0.9
-                elif relation == "rel:part_of" and {
-                    source_role,
-                    target_role,
-                } == {"agent_skill", "skill_family"}:
+                elif (
+                    relation == "rel:part_of"
+                    and self._skill_part_of is not None
+                    and self._skill_part_of(atoms_by_ref[source], atoms_by_ref[target])
+                ):
                     relation_weight = 0.75
                 else:
                     relation_weight = 0.0

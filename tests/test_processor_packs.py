@@ -401,7 +401,7 @@ def test_generic_semantic_facets_do_not_associate_unscoped_registry_procedures()
         [
             SemanticFacet(
                 atom_ref="registry_skill_dialogue",
-                subject="Cogito",
+                subject="Example",
                 intent="procedure:procedure",
                 outcome="available",
                 outcome_direction="positive",
@@ -410,7 +410,7 @@ def test_generic_semantic_facets_do_not_associate_unscoped_registry_procedures()
             ),
             SemanticFacet(
                 atom_ref="registry_skill_knowledge",
-                subject="Cogito",
+                subject="Example",
                 intent="procedure:procedure",
                 outcome="available",
                 outcome_direction="positive",

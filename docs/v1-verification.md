@@ -27,6 +27,7 @@ Status terms:
 | Stewardship and SMP | `src/amos/stewardship_service.py`, `src/amos/maintenance.py`, `src/amos/smp.py` | `tests/test_maintenance.py` |
 | Automatic policy and capacity | `src/amos/policy_service.py`, `src/amos/capacity_service.py`, `src/amos/workers.py` | `tests/test_policy_and_capacity.py` |
 | Routine text-index preservation and targeted stale-row restoration | `src/amos/index_service.py`, `src/amos/policy_service.py`, `src/amos/store.py` | `tests/test_policy_and_capacity.py::test_routine_policy_preserves_transactional_text_index` (update/delete correctness, zero routine rewrites, restoration after pruning or cleanup is disabled, and replay) |
+| Host adapters and generic defaults | `src/amos/adapter.py`, `src/amos/index_service.py`, `src/amos/policy_service.py` | `tests/test_memory_adapter.py` |
 | External processor packs | `src/amos/maintenance.py`, `src/amos/stewardship_service.py` | `tests/test_processor_packs.py` |
 | Processor worksets and hierarchical evidence coverage | `src/amos/maintenance.py`, `src/amos/stewardship_service.py` | `tests/test_processor_packs.py` |
 | Edge derivation and legacy migration | `src/amos/graph_service.py`, `src/amos/store.py` | `tests/test_maintenance.py` |
@@ -88,6 +89,8 @@ maintenance pass. It does not exercise HTTP, concurrent callers or continuous
 workers. Record the database size, fixture, machine, model configuration and
 load before comparing latency across runs.
 
+The [project workload guide](../benchmarks/README.md#project-workloads)
+describes the optional client driver required for end-to-end loopback tests.
 The December 14 studies are historical measurements on specific revisions.
 Their promotion, rollback and branch instructions applied to those trials.
 Use [current server settings](operations.md#choose-a-server-profile) and

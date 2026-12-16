@@ -403,7 +403,7 @@ class ContinuityService:
         existing = self.store.get_idempotency(conn, actor, key)
         if existing is None:
             return None
-        # Older Jev clients stored the full response in a separate capture.
+        # Older clients stored the full response in a separate capture.
         # Verify BOTH the original operation and the evidence before accepting
         # an upgrade retry, including after either idempotency row was compacted.
         if (existing["payload_digest"] != request_digest

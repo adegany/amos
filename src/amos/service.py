@@ -44,18 +44,20 @@ class Amos:
         maintenance_processor_paths: Sequence[str] | None = None,
         vector_model_snapshots: VectorModelSnapshotCache | None = None,
     ):
-        self.store = store or SQLiteStore(db_path)
         self.smp = SemanticMaintenanceProcessor()
         self.maintenance_processors = default_processor_registry(
             self.smp,
             processors=maintenance_processors,
             processor_paths=maintenance_processor_paths,
         )
+        adapter = self.maintenance_processors.bind_memory_adapter()
+        self.store = store or SQLiteStore(db_path)
         self.access = AccessService(self.store)
         self.indexes = IndexService(
             self.store,
             self.smp,
             vector_model_snapshots=vector_model_snapshots,
+            adapter=adapter,
         )
         self.graph = GraphService(self.store, self.indexes)
         self.temporal = TemporalService()

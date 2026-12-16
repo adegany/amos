@@ -8,7 +8,7 @@ Continuous maintenance closed the backlog in the 60/s repeat. It also kept publi
 
 ## What changed
 
-AMOS `6537b95` and `0807713` build on `a8f8be6`. Jev remained at `bc69e92`. The server option `--continuous-maintenance` defaults to off. The equivalent constructor option is `continuous_maintenance=True`. It starts three [workers](../src/amos/workers.py) on separate file-backed SQLite connections. The ordinary policy still handles lifecycle, text repair, stale index pruning, forced work and pressure rules. A disabled policy and a foreground recovery lease both block new work. The workers recheck admission and policy when publishing. A rejected journal pass can leave unreferenced staged chunks for subsequent collection.
+AMOS `6537b95` and `0807713` build on `a8f8be6`. The client remained at `bc69e92`. The server option `--continuous-maintenance` defaults to off. The equivalent constructor option is `continuous_maintenance=True`. It starts three [workers](../src/amos/workers.py) on separate file-backed SQLite connections. The ordinary policy still handles lifecycle, text repair, stale index pruning, forced work and pressure rules. A disabled policy and a foreground recovery lease both block new work. The workers recheck admission and policy when publishing. A rejected journal pass can leave unreferenced staged chunks for subsequent collection.
 
 - **Model publication.** Read frequencies, token rows, configuration and revision from a pinned view. Release the reader before computing the matrix and vectors in an isolated process for large background builds. Encode the vectors before taking the writer. Publish a complete generation at its actual input revision. If appends or a validated head replacement intervened, mark it stale and continue from newer inputs. The term count and epoch must account for all removals. Other removals, visibility changes, edits, deletion, a changed policy or another publication invalidate the attempt. The [implementation](../src/amos/index_service.py) keeps existing deadlines and arithmetic.
 - **Journal.** Extend verified v2 snapshots with ordered map updates for append and head-replacement events. Validate inherited chunks, preserve known edge IDs and fall back to a full snapshot for edits, deletions and unsupported events, or after 128 extensions. Stage up to 32 chunks or 2 MiB per batch. A single local compactor publishes only after rechecking the segment and snapshot boundary. Keep the configured live tail and at least two recovery generations. Revalidating inherited chunks and periodically rebuilding the full state still cost more as history grows.
@@ -17,7 +17,7 @@ AMOS `6537b95` and `0807713` build on `a8f8be6`. Jev remained at `bc69e92`. The 
 
 ## Matched write workload
 
-Four callers share an equally weighted mix of exact reads, full captures, Jev puts, new projects, head advances and full project saves, with 80 beliefs and 64 observation words each. The rate is the total offered operations per second. Scheduled latency includes queuing, retries and decoding. All databases, listeners and Jev workflow indexes were disposable. Runs used loopback only and reduced CPU priority. Several ran concurrently on the same host, so differences in the tails need replication on dedicated hardware. No production service, production data, deployment or external provider was involved.
+Four callers share an equally weighted mix of exact reads, full captures, client puts, new projects, head advances and full project saves, with 80 beliefs and 64 observation words each. The rate is the total offered operations per second. Scheduled latency includes queuing, retries and decoding. All databases, listeners and client workflow indexes were disposable. Runs used loopback only and reduced CPU priority. Several ran concurrently on the same host, so differences in the tails need replication on dedicated hardware. No production service, production data, deployment or external provider was involved.
 
 The first two rows compare the same build at the 40-second sample. The next two compare 6,000-call runs at the end of traffic. The [earlier result](../benchmarks/results/write-latency/sample-default.json) has shutdown counters only.
 
@@ -57,7 +57,7 @@ Each candidate verified all submitted writes and tracked feedback IDs on reopen.
 
 ## Combined growth and retrieval
 
-The planned 24-hour challenge used 800 seed records with 640 observation words each, 160-byte Jev put values, the same six operations at 100/s, and accelerated storage policy. This increases both record count and words per record tenfold. Both active and combined limits were 2,048 for this test only. Segments held up to 256 events, with an eight-event minimum and tail. Receipt age and requested policy intervals were five seconds. The 100/s challenge is a stress rate because no control qualified.
+The planned 24-hour challenge used 800 seed records with 640 observation words each, 160-byte client put values, the same six operations at 100/s, and accelerated storage policy. This increases both record count and words per record tenfold. Both active and combined limits were 2,048 for this test only. Segments held up to 256 events, with an eight-event minimum and tail. Receipt age and requested policy intervals were five seconds. The 100/s challenge is a stress rate because no control qualified.
 
 | AMOS | Stop sample | Writes verified | Peak uncollected | Full-save p95 | Automatic catch-up |
 |---|---:|---:|---:|---:|---:|
@@ -72,7 +72,7 @@ A separate 320-call read-heavy repeat at 5/s passed 120 write checks and retaine
 
 ## Correctness, rollback and next steps
 
-The AMOS suite passed 373 tests, and the paired Jev client and project subset passed 62. The pinned recall differential against the original matched 20 cases and 22 pages. [Failure tests](../tests/test_continuous_maintenance.py) cover head changes during publication, visibility and deletion races, loss of admission, competing publication, worker shutdown, corruption and recovery, and the transition across the 128-extension limit. An independent SQLite backup taken at revision 24 after seven extensions reopened on the preceding side branch, advanced to 26 and advanced again on this branch to 28. Both preserved the published fingerprint, feedback, old and new receipts, chain and replay.
+The AMOS suite passed 373 tests, and the paired client and project subset passed 62. The pinned recall differential against the original matched 20 cases and 22 pages. [Failure tests](../tests/test_continuous_maintenance.py) cover head changes during publication, visibility and deletion races, loss of admission, competing publication, worker shutdown, corruption and recovery, and the transition across the 128-extension limit. An independent SQLite backup taken at revision 24 after seven extensions reopened on the preceding side branch, advanced to 26 and advanced again on this branch to 28. Both preserved the published fingerprint, feedback, old and new receipts, chain and replay.
 
 For rollback, stop new arrivals, let active requests finish and restart without `--continuous-maintenance`. Keep the database and WAL together. Switching off the workers leaves existing v2 snapshots intact. Use the current recovery code for damaged incremental manifests. The preceding side branch can read intact v2 extensions. Original pre-v2 binaries require a verified compatible backup and reconciliation of later writes. Production-sized migration, failure recovery and restore remain untested.
 
@@ -82,14 +82,14 @@ The [next performance plan](amos-next-performance-plan.md) separates history gro
 
 ## Reproduce
 
-The [recorded trials](../benchmarks/results/sustained-maintenance/) contain aggregate measurements and live samples. `control*` used archived AMOS `3c0c326` and Jev `36caaa0` sources with the same driver. The `candidate*` files use `0807713` and `bc69e92`. `pairs.json` records each [gate](../benchmarks/check_load.py) result. `hour10`, `hour20` and `soak-large` are exploratory runs launched before the matrix change. `soak-retry` is the final attempt. The existing-project diagnostic removes project creation and leaves the same four callers, four advance projects and four save projects.
+The [recorded trials](../benchmarks/results/sustained-maintenance/) contain aggregate measurements and live samples. `control*` used archived AMOS `3c0c326` and client `36caaa0` sources with the same driver. The `candidate*` files use `0807713` and `bc69e92`. `pairs.json` records each [gate](../benchmarks/check_load.py) result. `hour10`, `hour20` and `soak-large` are exploratory runs launched before the matrix change. `soak-retry` is the final attempt. The existing-project diagnostic removes project creation and leaves the same four callers, four advance projects and four save projects.
 
-Use adjacent AMOS and Jev worktrees, starting in AMOS. The commands below select the new workers explicitly. They run against generated, disposable fixtures and can take hours. For control trials, point the two environment paths at the archived source pair, remove `--continuous-maintenance` and `--settle-seconds 30`, and schedule at least 6,000 arrivals and an hour of traffic. For the disabled comparison keep the new sources and the settlement option, removing only `--continuous-maintenance`.
+Start in AMOS and set `CLIENT_ROOT` to the [client checkout](../benchmarks/README.md#project-workloads). The commands below select the new workers explicitly. They run against generated, disposable fixtures and can take hours. For control trials, point the two environment paths at the archived source pair, remove `--continuous-maintenance` and `--settle-seconds 30`, and schedule at least 6,000 arrivals and an hour of traffic. For the disabled comparison keep the new sources and the settlement option, removing only `--continuous-maintenance`.
 
 ```bash
 set -eu
-export PYTHONDONTWRITEBYTECODE=1 COGITO_AMOS_CHECKOUT="$PWD"
-export PYTHONPATH="$PWD/src:$PWD/../cogito-jev/src"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$PWD/src:$PWD/benchmarks:$CLIENT_ROOT/src:$CLIENT_ROOT/benchmarks"
 mix=exact,capture,put,transition,advance,save
 run_trial() {
     nice -n 15 python -B benchmarks/project_load.py --clients 4 --sample-seconds 5 \

@@ -1,5 +1,6 @@
 """AMOS v1 reference implementation."""
 
+from .adapter import MemoryAdapter, SearchProjection
 from .errors import (
     AccessDenied,
     AmosError,
@@ -70,12 +71,14 @@ __all__ = [
     "IdempotencyConflict",
     "JournalProjector",
     "MemorySteward",
+    "MemoryAdapter",
     "MemoryPolicyWorker",
     "MaintenanceProposal",
     "MaintenanceProcessor",
     "PacketCacheInvalidator",
     "ProcessorRegistry",
     "SMPWorker",
+    "SearchProjection",
     "SemanticFacet",
     "SemanticMaintenanceProcessor",
     "SelfModelCalibrator",

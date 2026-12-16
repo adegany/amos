@@ -28,10 +28,6 @@ GOVERNANCE_MAINTENANCE_PROTECTED_TYPES = {
     "self_model",
 }
 
-LEGACY_PROPOSAL_RETENTION_SECONDS = {
-    "cogito.memory-recall-strategy.v1": 6 * 60 * 60,
-}
-
 
 class PolicyService:
     def __init__(
@@ -46,6 +42,7 @@ class PolicyService:
         stewardship: Any,
     ):
         self.store = store
+        self.adapter = indexes.adapter
         self.smp = smp
         self._memory_policy_lock = getattr(
             store, "memory_policy_lock", threading.Lock()
@@ -3172,32 +3169,18 @@ class PolicyService:
         }
 
 
-    @staticmethod
-    def _terminal_current_head_archive_allowed(
-        atom: Mapping[str, Any],
-    ) -> bool:
-        """Return whether a canonical head deliberately represents terminal state.
-
-        Canonical-head protection preserves the identity of a series; it does
-        not require the terminal head itself to remain in the hot set.  New
-        writers declare that intent explicitly.  The typed initiative profile
-        is retained as a narrow migration rule for terminal heads authored
-        before that flag existed.
-        """
-
-        atom_policy = atom.get("decay_policy")
-        atom_policy = atom_policy if isinstance(atom_policy, Mapping) else {}
-        if atom_policy.get("retain_archived_head") is True:
+    def _terminal_current_head_archive_allowed(self, atom: Mapping[str, Any]) -> bool:
+        policy = atom.get("decay_policy")
+        if isinstance(policy, Mapping) and policy.get("retain_archived_head") is True:
             return True
+        if not self.adapter.terminal_heads or atom.get("type") in GOVERNANCE_MAINTENANCE_PROTECTED_TYPES:
+            return False
         payload = atom.get("payload")
-        payload = payload if isinstance(payload, Mapping) else {}
-        return bool(
-            str(atom.get("type") or "") == "goal"
-            and payload.get("profile") == "cogito.internal-initiative.v1"
-            and str(payload.get("status") or "") == "closed"
-            and str(payload.get("lifecycle_stage") or "") == "closed"
-            and str(payload.get("frontier_status") or "") == "closed"
-        )
+        if not isinstance(payload, Mapping):
+            return False
+        profile = payload.get("profile")
+        rule = self.adapter.terminal_heads.get(profile) if isinstance(profile, str) else None
+        return rule is not None and rule(atom)
 
     def _run_decay_policy(
         self,
@@ -3237,7 +3220,7 @@ class PolicyService:
             tuple[dict[str, Any], dict[str, Any]]
         ] = []
         possible_heads = (
-            workset.head_actions(current_head_refs) if workset else
+            workset.head_actions(current_head_refs, self.adapter.terminal_heads) if workset else
             (self.store.get_atom(ref) for ref in sorted(current_head_refs))
         )
         for atom in possible_heads:
@@ -3272,7 +3255,10 @@ class PolicyService:
         if decay.get("archive_superseded", True):
             superseded_refs = workset.replacements() if workset else self._active_superseded_refs()
         if workset:
-            atoms = list(workset.decay_atoms(current_head_refs, superseded_refs, require_atom_policy))
+            atoms = list(workset.decay_atoms(
+                current_head_refs, superseded_refs, require_atom_policy,
+                include_head_payloads=self.adapter.prepare_archive is not None,
+            ))
         else:
             atoms = self.store.list_atoms_filtered(
                 lifecycle_states=["active", "proposed", "superseded"]
@@ -3284,18 +3270,12 @@ class PolicyService:
             str(atom["id"]) for atom, _action in terminal_head_plans
         }
         edge_degrees = self.store.edge_degree_counts()
-        current_plugin_digests: dict[str, str] = {}
-        for atom in atoms:
-            if str(atom.get("id") or "") not in current_head_refs:
-                continue
-            payload = atom.get("payload")
-            payload = payload if isinstance(payload, Mapping) else {}
-            if payload.get("profile") != "cogito.plugin-activation.v1":
-                continue
-            plugin_name = str(payload.get("plugin_name") or "")
-            package_digest = str(payload.get("package_digest") or "")
-            if plugin_name and package_digest:
-                current_plugin_digests[plugin_name] = package_digest
+        archive_rule = None
+        if self.adapter.prepare_archive is not None:
+            archive_rule = self.adapter.prepare_archive(
+                atom["payload"] for atom in atoms
+                if atom["id"] in current_head_refs and isinstance(atom.get("payload"), Mapping)
+            )
         historically_satisfied_commitments = workset.satisfied_commitments() if workset else {
             str(edge.get("target_ref") or "")
             for edge in self.store.list_edges(include_deleted=True)
@@ -3324,49 +3304,16 @@ class PolicyService:
                 continue
             if str(atom.get("type") or "") in GOVERNANCE_MAINTENANCE_PROTECTED_TYPES:
                 continue
-            atom_policy = (
-                dict(atom.get("decay_policy") or {})
-                if isinstance(atom.get("decay_policy"), Mapping)
-                else {}
-            )
-            payload = atom.get("payload")
-            payload = payload if isinstance(payload, Mapping) else {}
-            plugin_name = str(payload.get("plugin_name") or "")
-            current_plugin_digest = current_plugin_digests.get(plugin_name)
-            obsolete_plugin_semantic_revision = (
-                atom.get("lifecycle_state") == "active"
-                and payload.get("profile") == "cogito.skill-semantic-node.v1"
-                and atom_policy.get("protection_reason")
-                == "authoritative_plugin_registry"
-                and current_plugin_digest is not None
-                and str(payload.get("plugin_digest") or "")
-                != current_plugin_digest
-            )
-            if obsolete_plugin_semantic_revision:
-                action = {
-                    "action": "archive",
-                    "reason": "obsolete_plugin_semantic_revision",
-                    "health_status": "stale",
-                }
-                planned.append((atom, action))
-                planned_archives.add(str(atom["id"]))
-                continue
-            orphaned_authority_revision = (
-                atom.get("lifecycle_state") == "active"
-                and str(atom.get("type") or "") == "procedure"
-                and atom_policy.get("protection_reason")
-                == "authoritative_plugin_registry"
-                and int(edge_degrees.get(str(atom["id"]), 0) or 0) == 0
-            )
-            if orphaned_authority_revision:
-                action = {
-                    "action": "archive",
-                    "reason": "orphaned_noncanonical_authority_revision",
-                    "health_status": "stale",
-                }
-                planned.append((atom, action))
-                planned_archives.add(str(atom["id"]))
-                continue
+            if archive_rule is not None and atom["lifecycle_state"] == "active":
+                reason = archive_rule(atom, edge_degrees.get(atom["id"], 0))
+                if reason:
+                    planned.append((atom, {
+                        "action": "archive", "reason": reason, "health_status": "stale",
+                    }))
+                    planned_archives.add(atom["id"])
+                    continue
+            atom_policy = atom.get("decay_policy")
+            atom_policy = atom_policy if isinstance(atom_policy, Mapping) else {}
             explicit_atom_policy = self._has_explicit_atom_decay_policy(atom_policy)
             superseded_action = duplicate_actions.get(str(atom["id"]))
             if superseded_action is None:
@@ -3878,8 +3825,7 @@ class PolicyService:
         return True
 
 
-    @staticmethod
-    def _proposal_retention(atom: Mapping[str, Any]) -> dict[str, Any]:
+    def _proposal_retention(self, atom: Mapping[str, Any]) -> dict[str, Any]:
         payload = atom.get("payload")
         if not isinstance(payload, Mapping):
             return {}
@@ -3887,7 +3833,7 @@ class PolicyService:
         if isinstance(retention, Mapping):
             return dict(retention)
         profile = str(payload.get("profile") or "")
-        archive_after_seconds = LEGACY_PROPOSAL_RETENTION_SECONDS.get(profile)
+        archive_after_seconds = self.adapter.proposal_retention_seconds.get(profile)
         if archive_after_seconds is None:
             return {}
         return {

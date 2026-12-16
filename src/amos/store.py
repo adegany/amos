@@ -605,12 +605,6 @@ class SQLiteStore:
                 ON amos_atoms(deleted, updated_at);
             CREATE INDEX IF NOT EXISTS idx_atoms_lifecycle_health_type
                 ON amos_atoms(lifecycle_state, health_status, type);
-            CREATE INDEX IF NOT EXISTS idx_atoms_skill_authority
-                ON amos_atoms(
-                    json_extract(payload, '$.profile'),
-                    json_extract(payload, '$.plugin_digest')
-                )
-                WHERE deleted = 0;
             CREATE INDEX IF NOT EXISTS idx_atoms_interaction_stream_sequence
                 ON amos_atoms(
                     json_extract(payload, '$.conversation_id'),
@@ -2659,17 +2653,15 @@ class SQLiteStore:
             if not values:
                 clauses.append("0 = 1")
                 continue
-            if field in {"profile", "plugin_digest"}:
-                expression = f"json_extract({payload_column}, '$.{field}')"
+            expression = f"CAST(json_extract({payload_column}, ?) AS TEXT)"
+            params.append(f'$."{field}"')
+            if len(values) == 1:
+                clauses.append(f"{expression} = ?")
+                params.append(values[0])
             else:
-                expression = f"json_extract({payload_column}, ?)"
-                params.append(f'$."{field}"')
-            clauses.append(
-                f"CAST({expression} AS TEXT) IN ("
-                "SELECT CAST(value AS TEXT) FROM json_each(?)"
-                ")"
-            )
-            params.append(canonical_json(list(values)))
+                # Keep large sets below SQLite's bound-parameter limit.
+                clauses.append(f"{expression} IN (SELECT CAST(value AS TEXT) FROM json_each(?))")
+                params.append(canonical_json(list(values)))
 
     def active_replacements(self, refs: Sequence[str]) -> dict[str, list[str]]:
         """Start at both indexed endpoints, then verify only adjacent atoms."""

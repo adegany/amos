@@ -923,7 +923,7 @@ def test_constitutional_critical_transition_requires_available_critic(amos):
             "id": "proposal_constitution_manifest_v2",
             "type": "procedure",
             "payload": {
-                "profile": "cogito.constitution-manifest.v2",
+                "profile": "example.constitution-manifest.v2",
                 "trigger_context": "constitutional boot",
                 "steps": ["verify exact roots"],
                 "review_status": "proposed",

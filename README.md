@@ -114,6 +114,11 @@ connections. Writes share one queue. A write can change several records and
 append several events in one transaction. Search indexes and cached views can
 be rebuilt. [Follow a write through commit, recall and replay](docs/architecture.md).
 
+AMOS has no required client package. Hosts can supply a trusted
+[memory adapter](docs/developer-guide.md#host-memory-adapters) at startup
+to interpret their own payloads. Use the same adapter on every connection
+to that database, including maintenance and recovery tools.
+
 The HTTP service starts a scheduled memory-policy worker by default. A
 file-backed service can also run separate workers for search-model publication,
 journal compaction and idempotency cleanup. The

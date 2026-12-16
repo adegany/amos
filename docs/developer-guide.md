@@ -814,6 +814,57 @@ producer. Health diagnostics expose component structure, type/relation mix,
 hub concentration, edge confidence/provenance, unresolved refs, proposal
 backlog quality, and recent processor effectiveness.
 
+### Host memory adapters
+
+A startup processor can expose a `memory_adapter` attribute. This is trusted
+in-process code with database-wide responsibilities. Use it only when the
+host needs semantics beyond typed AMOS records and explicit policy fields.
+An ordinary maintenance processor can still work solely with evidence windows.
+
+```python
+from amos import MemoryAdapter, SearchProjection
+
+def project(payload):
+    if payload.get("profile") != "catalog.part":
+        return None
+    avoid = payload.get("avoid", ())
+    return SearchProjection(payload.get("label"), avoid, avoid)
+
+class CatalogProcessor:
+    processor_id = "example.catalog"
+    processor_version = "1"
+    memory_adapter = MemoryAdapter(project_search=project)
+
+    def supports(self, window):
+        return False
+
+    def propose(self, window):
+        return []
+```
+
+Pass `maintenance_processors=[CatalogProcessor()]` to `Amos` or load the
+processor at startup via [the CLI](operations.md#keep-host-rules-consistent).
+A service accepts one adapter and any number of ordinary processors. A request
+cannot select an adapter. Late registration cannot change the active rules.
+
+- `project_search` returns values to tokenize, negative values and individual
+  exclusion phrases. Return `None` for ordinary indexing. `reference_prefixes`
+  extends lexical identifier filtering. `skill_part_of` can enable specific
+  part-of links in skill discovery.
+- `terminal_heads` maps payload profiles to predicates on complete head atoms.
+  Explicit `decay_policy.retain_archived_head=true` remains sufficient.
+  `proposal_retention_seconds` supplies defaults for older profiles. An explicit
+  `payload.proposal_retention` takes precedence.
+- `prepare_archive` receives current head payloads once per decay pass and
+  returns a function of the candidate atom and its edge count. Return a reason
+  to archive a stale revision or `None` to continue normal policy. AMOS checks
+  scope, current heads and protected types before consulting the rule.
+
+Keep hooks deterministic and free of side effects. Match the intended profiles
+narrowly. Search projections affect ranking, never visibility. See the
+[adapter tests](../tests/test_memory_adapter.py) for an independent catalog,
+reopen checks and both policy paths.
+
 ## 9. Model durable agent identity separately from processors
 
 For multi-agent systems, store each durable agent's self-model, capabilities,

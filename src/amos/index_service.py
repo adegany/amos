@@ -20,6 +20,7 @@ from ._service_support import (
     SEARCH_INDEX_SCHEMA,
     _top_symmetric_components,
 )
+from .adapter import MemoryAdapter
 from .errors import RequestDeadlineExceeded, ValidationError
 from .request_context import check_deadline, remaining_seconds
 from .schemas import canonical_json, digest, normalize_atom, stable_id, utc_now
@@ -63,21 +64,7 @@ _RETRIEVAL_STOPWORDS = {
     "that", "the", "their", "this", "to", "was", "were", "will", "with",
     "true", "false", "none", "null", "active", "proposed", "pending",
 }
-_REFERENCE_TOKEN = re.compile(
-    r"^(?:atom|evt|evd|thread|cycle|repisode|curriculum|endogenous_work|"
-    r"kproject|agent_project)_[a-z0-9_-]{8,}$"
-)
-
-_SKILL_BINDING_PROFILE = "cogito.skill-definition-binding.v2"
-_SKILL_FAMILY_PROFILE = "cogito.skill-family-definition.v1"
-_SKILL_SEMANTIC_PROFILE = "cogito.skill-semantic-node.v1"
-_SKILL_SELECTION_POSITIVE_FIELDS = (
-    "semantic_capabilities",
-    "input_shapes",
-    "work_products",
-    "retrieval_examples",
-)
-_SKILL_SELECTION_NEGATIVE_FIELDS = ("exclusions",)
+_REFERENCE_PREFIXES = ("atom", "evt", "evd", "thread")
 
 
 class VectorModelSnapshotCache:
@@ -179,13 +166,13 @@ class VectorModelSnapshotCache:
             return snapshot
 
 
-def _content_token(token: str) -> bool:
+def _content_token(token: str, reference: re.Pattern[str]) -> bool:
     """Keep lexical retrieval focused on semantic content, not wire metadata."""
 
     token = str(token or "").strip().lower()
     if len(token) <= 1 or token in _RETRIEVAL_STOPWORDS:
         return False
-    if _REFERENCE_TOKEN.fullmatch(token):
+    if reference.fullmatch(token):
         return False
     if len(token) >= 12 and all(character in "0123456789abcdef" for character in token):
         return False
@@ -194,12 +181,12 @@ def _content_token(token: str) -> bool:
     return True
 
 
-def _semantic_tokens(raw_tokens: Collection[str]) -> list[str]:
+def _semantic_tokens(raw_tokens: Collection[str], reference: re.Pattern[str]) -> list[str]:
     expanded = set(raw_tokens)
     for token in raw_tokens:
         if "_" in token:
             expanded.update(token.split("_"))
-    return sorted(token for token in expanded if _content_token(token))
+    return sorted(token for token in expanded if _content_token(token, reference))
 
 
 class IndexService:
@@ -211,7 +198,12 @@ class IndexService:
         store: Any,
         smp: Any,
         vector_model_snapshots: VectorModelSnapshotCache | None = None,
+        *,
+        adapter: MemoryAdapter | None = None,
     ):
+        self.adapter = adapter or MemoryAdapter()
+        prefixes = "|".join(map(re.escape, _REFERENCE_PREFIXES + self.adapter.reference_prefixes))
+        self._reference_token = re.compile(r"(?:" + prefixes + r")_[a-z0-9_-]{8,}")
         self.store = store
         self.smp = smp
         self._smp_vector_model_graph_version: int | None = None
@@ -238,63 +230,16 @@ class IndexService:
             )
         )
 
-    def _search_text_for_atom(self, atom: Mapping[str, Any]) -> str:
+    def _search_inputs(
+        self, atom: Mapping[str, Any]
+    ) -> tuple[Any, Any, Sequence[str]]:
         payload = atom.get("payload", {})
-        if not isinstance(payload, Mapping):
-            return self._search_text_for_value(payload).lower()
-        profile = str(payload.get("profile") or "")
-        if profile == _SKILL_BINDING_PROFILE:
-            selection = payload.get("selection_contract")
-            selection = selection if isinstance(selection, Mapping) else {}
-            return self._search_text_for_value(
-                {
-                    "skill_id": payload.get("skill_id"),
-                    "skill_name": payload.get("skill_name"),
-                    "description": payload.get("description"),
-                    "family_refs": payload.get("family_refs"),
-                    "selection_contract": {
-                        field: selection.get(field)
-                        for field in _SKILL_SELECTION_POSITIVE_FIELDS
-                        if selection.get(field)
-                    },
-                }
-            ).lower()
-        if profile == _SKILL_FAMILY_PROFILE:
-            return self._search_text_for_value(
-                {
-                    "family_id": payload.get("family_id"),
-                    "name": payload.get("name"),
-                    "description": payload.get("description"),
-                }
-            ).lower()
-        if profile == _SKILL_SEMANTIC_PROFILE:
-            return self._search_text_for_value(
-                {
-                    "semantic_context_key": payload.get("semantic_context_key"),
-                    "name": payload.get("name"),
-                    "description": payload.get("description"),
-                    "retrieval_examples": payload.get("retrieval_examples"),
-                }
-            ).lower()
-        return self._search_text_for_value(payload).lower()
-
-
-    def _negative_search_text_for_atom(self, atom: Mapping[str, Any]) -> str:
-        payload = atom.get("payload", {})
-        if not isinstance(payload, Mapping):
-            return ""
-        if str(payload.get("profile") or "") != _SKILL_BINDING_PROFILE:
-            return ""
-        selection = payload.get("selection_contract")
-        selection = selection if isinstance(selection, Mapping) else {}
-        return self._search_text_for_value(
-            {
-                field: selection.get(field)
-                for field in _SKILL_SELECTION_NEGATIVE_FIELDS
-                if selection.get(field)
-            }
-        ).lower()
-
+        project = self.adapter.project_search
+        if project is not None and isinstance(payload, Mapping):
+            projection = project(payload)
+            if projection is not None:
+                return projection.values, projection.negative_values, projection.negative_phrases
+        return payload, (), ()
 
     def _search_text_for_value(self, value: Any) -> str:
         if type(value) is str:
@@ -309,26 +254,18 @@ class IndexService:
 
     def _search_index_for_atom(self, atom: Mapping[str, Any]) -> dict[str, Any]:
         self._sync_smp_vector_model()
-        text = self._search_text_for_atom(atom)
-        negative_text = self._negative_search_text_for_atom(atom)
-
+        values, negatives, phrases = self._search_inputs(atom)
+        text = self._search_text_for_value(values).lower()
+        negative_text = self._search_text_for_value(negatives).lower() if negatives else ""
         counts = Counter(tokenize(text))
-        payload = atom.get("payload", {})
-        selection = (
-            payload.get("selection_contract")
-            if isinstance(payload, Mapping)
-            else None
-        )
-        selection = selection if isinstance(selection, Mapping) else {}
         return {
             "text": text,
-            "tokens": _semantic_tokens(counts),
+            "tokens": _semantic_tokens(counts, self._reference_token),
             "negative_text": negative_text,
-            "negative_tokens": _semantic_tokens(set(tokenize(negative_text))),
+            "negative_tokens": _semantic_tokens(set(tokenize(negative_text)), self._reference_token),
             "negative_phrases": [
                 str(item).strip().lower()
-                for field in _SKILL_SELECTION_NEGATIVE_FIELDS
-                for item in selection.get(field, []) or []
+                for item in phrases
                 if str(item).strip()
             ],
             "vector": self.smp.encode_counts(counts),
@@ -405,7 +342,8 @@ class IndexService:
                         # The text and lexical features already use this schema.
                         # Only the vector depends on the published generation.
                         model = self.smp.vector_model_info()
-                        text = self._search_text_for_atom(atom)
+                        values, _, _ = self._search_inputs(atom)
+                        text = self._search_text_for_value(values).lower()
                         index["text"] = text
                         key = (
                             self.store._runtime_key,
@@ -1056,7 +994,7 @@ class IndexService:
         normalized = sorted(
             token
             for token in {token.strip().lower() for token in tokens if token.strip()}
-            if _content_token(token)
+            if _content_token(token, self._reference_token)
         )
         if not normalized or self.store.atom_text_index_count() == 0:
             return None

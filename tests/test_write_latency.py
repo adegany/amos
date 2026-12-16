@@ -130,7 +130,7 @@ def advance(service, name, previous=None, *, guard=None, policy=None):
 
 
 def read_guard(service):
-    return {"target_processor": "cogito.jev",
+    return {"target_processor": "example.reader",
             "payload_digest": digest(service.store.get_atom("first")["payload"])}
 
 
@@ -141,7 +141,7 @@ def test_index_reuse_and_guard_feedback(amos, monkeypatch, publish):
         amos.indexes.rebuild()
     guard = read_guard(amos)
     options = dict(atom_ids=["first"], heads=[], scope={}, requester="worker",
-                   target_processor="cogito.jev", include_archived=True,
+                   target_processor="example.reader", include_archived=True,
                    include_low_health=True, include_superseded=True, payload_only=True)
     from amos.request_context import request_context
     with request_context(deadline_epoch_seconds=None, request_id=None, record_read_effects=False):
@@ -200,7 +200,7 @@ def test_guard_between_read_and_cas(amos, change):
     advance(amos, "first")
     guard = read_guard(amos)
     if change == "archive":
-        # Jev includes archived work in its ordinary exact prior read.
+        # Exact prior reads can include archived work.
         amos.archive_atom("first")
         advance(amos, "second", "first", guard=guard)
         assert amos.store.graph_version() == 5
