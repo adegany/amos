@@ -475,10 +475,18 @@ def test_smp_resolves_tokens_and_vectors_once_per_atom_per_pass(amos, monkeypatc
 
     monkeypatch.setattr(service, "_atom_search_index", index)
     monkeypatch.setattr(service.smp, "encode", vector)
-    for count in (1, 2):
-        service.run_smp_analysis()
-        assert len(terms) == 30 and set(terms.values()) == {count}
-        assert vectors == terms
+    yields = []
+    monkeypatch.setattr("amos.stewardship_service.sleep", yields.append)
+    expected = service.run_smp_analysis()
+    assert not yields
+    assert len(terms) == 30 and set(terms.values()) == {1}
+    assert vectors == terms
+
+    amos.store.enable_bounded_maintenance()
+    assert service.run_smp_analysis() == expected
+    assert yields and set(yields) == {0}
+    assert len(terms) == 30 and set(terms.values()) == {2}
+    assert vectors == terms
 
 
 def test_link_decisions_match_direct_comparison_with_precomputed_vectors(amos):

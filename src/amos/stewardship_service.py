@@ -1,6 +1,7 @@
 """StewardshipService implementation for the AMOS service facade."""
 
 from heapq import nsmallest
+from time import sleep
 from typing import Any, Mapping, Sequence
 
 from ._service_support import (
@@ -499,11 +500,22 @@ class StewardshipService:
         clusters = self.smp.cluster(atoms)
         conflicts = self.smp.detect_conflicts(atoms)
         health = [self.smp.propose_health(atom) for atom in atoms]
-        # Every link comparison in this pass uses the same atom projections.
+
+        def scoring_atoms():
+            if not self.store.workset:
+                yield from atoms
+                return
+            # Give foreground threads returning from SQLite a chance to run
+            # during the worker's CPU-bound encoding and link comparisons.
+            for n, atom in enumerate(atoms, 1):
+                yield atom
+                if n % 4 == 0:
+                    sleep(0)
+
         tokens = {}
-        vectors = {a["id"]: self.smp.encode(a) for a in atoms} if len(atoms) > 1 else {}
+        vectors = {a["id"]: self.smp.encode(a) for a in scoring_atoms()} if len(atoms) > 1 else {}
         links = []
-        for index, atom in enumerate(atoms):
+        for index, atom in enumerate(scoring_atoms()):
             links.extend(
                 self.smp.propose_links(
                     atom,
