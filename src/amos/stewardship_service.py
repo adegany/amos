@@ -501,12 +501,14 @@ class StewardshipService:
         health = [self.smp.propose_health(atom) for atom in atoms]
         # Every link comparison in this pass uses the same atom projections.
         tokens = {}
+        vectors = {a["id"]: self.smp.encode(a) for a in atoms} if len(atoms) > 1 else {}
         links = []
         for index, atom in enumerate(atoms):
             links.extend(
                 self.smp.propose_links(
                     atom,
                     self._smp_link_candidates(atom, atoms[index + 1 :], tokens),
+                    vectors=vectors,
                 )
             )
         outputs = shape_reports + clusters + conflicts + health + links
@@ -543,7 +545,9 @@ class StewardshipService:
         def terms(record):
             key = record["id"]
             if key not in tokens:
-                tokens[key] = set(self._atom_search_index(record)["tokens"])
+                # Lexical overlap only needs tokens from the current search
+                # schema. The published model changes the vector alone.
+                tokens[key] = set(self._atom_search_index(record, allow_stale=True)["tokens"])
             return tokens[key]
 
         atom_tokens = terms(atom)

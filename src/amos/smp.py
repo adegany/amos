@@ -220,44 +220,21 @@ class SemanticMaintenanceProcessor:
     def compare(
         self, atom_a: Mapping[str, Any], atom_b: Mapping[str, Any]
     ) -> dict[str, Any]:
-        similarity = cosine(self.encode(atom_a), self.encode(atom_b))
-        relation_guess = "rel:similar_to"
-        reason_code = "policy_required"
-        recommended_action: dict[str, Any] = {
-            "type": "add_candidate_link",
-            "relation": "rel:similar_to",
-        }
-        risk = "low"
-        if same_payload_signature(atom_a, atom_b):
-            relation_guess = "rel:similar_to"
-            reason_code = "near_duplicate"
-            recommended_action = {
-                "type": "propose_duplicate_link",
-                "relation": "rel:similar_to",
-            }
-            risk = "medium"
-            similarity = max(similarity, 0.98)
-        elif contradiction_signature(atom_a) and contradiction_signature(atom_b):
-            key_a, value_a = contradiction_signature(atom_a)  # type: ignore[misc]
-            key_b, value_b = contradiction_signature(atom_b)  # type: ignore[misc]
-            if key_a == key_b and value_a != value_b:
-                relation_guess = "rel:contradicts"
-                reason_code = "contradiction_candidate"
-                recommended_action = {
-                    "type": "propose_conflict_link",
-                    "relation": "rel:contradicts",
-                }
-                risk = "high"
-                similarity = max(similarity, 0.85)
+        similarity, relation, reason, risk = _link_score(
+            atom_a, atom_b, self.encode(atom_a), self.encode(atom_b)
+        )
+        action = {
+            "near_duplicate": "propose_duplicate_link",
+            "contradiction_candidate": "propose_conflict_link",
+        }.get(reason, "add_candidate_link")
         return self._output(
             input_refs=[input_ref(atom_a), input_ref(atom_b)],
             output_type="comparison",
-            confidence=round(similarity, 4),
-            reason_code=reason_code,
+            confidence=similarity,
+            reason_code=reason,
             recommended_action={
-                **recommended_action,
-                "similarity": round(similarity, 4),
-                "relation_guess": relation_guess,
+                "type": action, "relation": relation, "similarity": similarity,
+                "relation_guess": relation,
             },
             risk_level=risk,
         )
@@ -390,28 +367,31 @@ class SemanticMaintenanceProcessor:
         )
 
     def propose_links(
-        self, atom: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]
+        self,
+        atom: Mapping[str, Any],
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        vectors: Mapping[str, Sequence[float]] | None = None,
     ) -> list[dict[str, Any]]:
+        if not candidates:
+            return []
+
+        def vector(record):
+            return self.encode(record) if vectors is None else vectors[record["id"]]
+
+        source = vector(atom)
         outputs = []
         for candidate in candidates:
-            comparison = self.compare(atom, candidate)
-            similarity = comparison["recommended_action"].get("similarity", 0.0)
+            similarity, relation, reason, risk = _link_score(atom, candidate, source, vector(candidate))
             if similarity >= 0.65:
                 outputs.append(
                     self._output(
                         input_refs=[input_ref(atom), input_ref(candidate)],
                         output_type="edge_candidate",
                         confidence=similarity,
-                        reason_code=comparison["reason_code"],
-                        recommended_action={
-                            "type": "add_candidate_link",
-                            "relation": comparison["recommended_action"][
-                                "relation_guess"
-                            ],
-                        },
-                        risk_level="medium"
-                        if comparison["reason_code"] == "near_duplicate"
-                        else comparison["risk_level"],
+                        reason_code=reason,
+                        recommended_action={"type": "add_candidate_link", "relation": relation},
+                        risk_level=risk,
                     )
                 )
         return outputs
@@ -529,6 +509,19 @@ def input_ref(value: Mapping[str, Any] | str) -> str:
     if isinstance(value, str):
         return stable_id("text", value)
     return str(value.get("id") or value.get("edge_id") or stable_id("input", value))
+
+
+def _link_score(atom_a, atom_b, vector_a, vector_b) -> tuple[float, str, str, str]:
+    """Use the same decision for a direct comparison and a proposed edge."""
+    similarity = cosine(vector_a, vector_b)
+    if same_payload_signature(atom_a, atom_b):
+        return max(similarity, 0.98), "rel:similar_to", "near_duplicate", "medium"
+    left = contradiction_signature(atom_a)
+    if left:
+        right = contradiction_signature(atom_b)
+        if right and left[0] == right[0] and left[1] != right[1]:
+            return max(similarity, 0.85), "rel:contradicts", "contradiction_candidate", "high"
+    return similarity, "rel:similar_to", "policy_required", "low"
 
 
 def same_payload_signature(atom_a: Mapping[str, Any], atom_b: Mapping[str, Any]) -> bool:

@@ -456,19 +456,65 @@ def test_graph_neighbor_window_matches_scan_without_loading_unrelated_rows(amos,
     assert replace(window(), generated_at=expected.generated_at) == expected
 
 
-def test_smp_resolves_tokens_only_once_per_atom_per_pass(amos, monkeypatch):
+def test_smp_resolves_tokens_and_vectors_once_per_atom_per_pass(amos, monkeypatch):
     for n in range(30):
         add(amos, f"item-{n}")
     service = amos.stewardship
     original = service._atom_search_index
-    calls = Counter()
+    encode = service.smp.encode
+    terms = Counter()
+    vectors = Counter()
 
-    def count(atom):
-        calls[atom["id"]] += 1
-        return original(atom)
+    def index(atom, **options):
+        terms[atom["id"]] += 1
+        return original(atom, **options)
 
-    monkeypatch.setattr(service, "_atom_search_index", count)
-    service.run_smp_analysis()
-    assert len(calls) == 30 and set(calls.values()) == {1}
-    service.run_smp_analysis()
-    assert set(calls.values()) == {2}
+    def vector(atom):
+        vectors[atom["id"]] += 1
+        return encode(atom)
+
+    monkeypatch.setattr(service, "_atom_search_index", index)
+    monkeypatch.setattr(service.smp, "encode", vector)
+    for count in (1, 2):
+        service.run_smp_analysis()
+        assert len(terms) == 30 and set(terms.values()) == {count}
+        assert vectors == terms
+
+
+def test_link_decisions_match_direct_comparison_with_precomputed_vectors(amos):
+    smp = amos.smp
+    left = add(amos, "a", payload={"subject": "project", "predicate": "mode", "value": 1})
+    candidates = [
+        add(amos, "b", payload={"subject": "project", "predicate": "mode", "value": 1}),
+        add(amos, "c", payload={"subject": "project", "predicate": "mode", "value": 2}),
+        add(amos, "d"),
+    ]
+    vectors = {a["id"]: smp.encode(a) for a in [left, *candidates]}
+    links = smp.propose_links(left, candidates, vectors=vectors)
+    assert links == smp.propose_links(left, candidates)
+    assert links[0]["reason_code"] == "near_duplicate"
+    assert links[1]["reason_code"] == "contradiction_candidate"
+    for link, candidate in zip(links, candidates):
+        decision = smp.compare(left, candidate)
+        assert link["recommended_action"]["relation"] == decision["recommended_action"]["relation_guess"]
+        for key in ("confidence", "reason_code", "risk_level"):
+            assert link[key] == decision[key]
+
+
+def test_cooccurrence_matches_per_document_additions_across_blocks():
+    import math
+    from amos.index_service import _cooccurrence_matrix
+
+    terms = ["common", "odd", "rare", "last"]
+    docs = [["common", "excluded"] + (["odd"] if i % 2 else []) +
+            (["rare"] if i % 7 == 0 else []) for i in range(4113)]
+    docs[-1].append("last")
+    counts = Counter(token for doc in docs for token in doc)
+    weights = [math.log((1 + len(docs)) / (1 + counts[t])) + 1 for t in terms]
+    expected = [[0.0] * len(terms) for _ in terms]
+    for doc in docs:
+        present = [i for i, token in enumerate(terms) if token in doc]
+        for i in present:
+            for j in present:
+                expected[i][j] += weights[i] * weights[j]
+    assert _cooccurrence_matrix(docs, terms, counts) == expected

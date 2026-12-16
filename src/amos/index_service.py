@@ -10,7 +10,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Collection
-from itertools import chain, combinations
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -26,6 +26,36 @@ from .request_context import check_deadline, remaining_seconds
 from .schemas import canonical_json, digest, normalize_atom, stable_id, utc_now
 from .smp import tokens as tokenize
 from .store import TokenDocuments
+
+
+def _cooccurrence_matrix(documents, terms, frequencies):
+    """Count shared documents in bounded blocks, preserving the exact weighted sums."""
+    positions = {token: i for i, token in enumerate(terms)}
+    weights = [math.log((1.0 + len(documents)) / (1.0 + frequencies[t])) + 1.0 for t in terms]
+    matrix = [[0.0] * len(terms) for _ in terms]
+    # Each bit represents one document. Bound the integer width even for a
+    # long history, then fill both halves from the same intersection count.
+    block = 4096
+    for start in range(0, len(documents), block):
+        masks = [0] * len(terms)
+        for offset, tokens_in_doc in enumerate(documents[start:start + block]):
+            bit = 1 << offset
+            for token in tokens_in_doc:
+                index = positions.get(token)
+                if index is not None:
+                    masks[index] |= bit
+        for left, mask in enumerate(masks):
+            if not mask:
+                continue
+            for right in range(left + 1):
+                count = (mask & masks[right]).bit_count()
+                if count:
+                    # Multiplying by count changes rounding and can alter the solver.
+                    total = matrix[left][right]
+                    for value in repeat(weights[left] * weights[right], count):
+                        total += value
+                    matrix[left][right] = matrix[right][left] = total
+    return matrix
 
 
 def _isolated_lsa(*, native=False, **inputs):
@@ -920,25 +950,8 @@ class IndexService:
                 "dimensions": 0,
                 "vectors": {},
             }
-        term_index = {token: index for index, token in enumerate(terms)}
         n_terms = len(terms)
-        idf = {
-            token: math.log((1.0 + n_docs) / (1.0 + frequencies[token])) + 1.0
-            for token in terms
-        }
-        matrix = [[0.0] * n_terms for _ in range(n_terms)]
-        for tokens_in_doc in documents:
-            indexed = [
-                (term_index[token], idf[token])
-                for token in tokens_in_doc
-                if token in term_index
-            ]
-            for index, weight in indexed:
-                matrix[index][index] += weight * weight
-            for (left, left_weight), (right, right_weight) in combinations(indexed, 2):
-                value = left_weight * right_weight
-                matrix[left][right] += value
-                matrix[right][left] += value
+        matrix = _cooccurrence_matrix(documents, terms, frequencies)
         components = _top_symmetric_components(
             matrix,
             count=min(max(0, int(dimensions)), n_terms),
