@@ -138,11 +138,66 @@ def test_option_is_private_to_the_journal_worker(tmp_path):
     assert not _parser().parse_args(["serve"]).partition_journal
     server = AmosHTTPServer(("127.0.0.1", 0), str(tmp_path / "case.db"), partition_journal=True)
     try:
-        assert server.continuous._services["journal"].store.partition_journal
-        assert not server.amos.store.partition_journal
-        assert not server.policy_worker_amos.store.partition_journal
+        workers = server.continuous._services
+        default = server.amos.store.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        for service in (server.amos, server.policy_worker_amos, *workers.values()):
+            store = service.store
+            journal = service is workers["journal"]
+            assert store.partition_journal is journal
+            assert store.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == (
+                4096 if journal else default
+            )
+            assert store.conn.execute("PRAGMA synchronous").fetchone()[0] == 1
     finally:
         server.server_close()
+
+
+def test_publication_releases_writer_before_checkpoint_with_pinned_reader(amos, monkeypatch):
+    store = amos.store
+    enable(store)
+    advance(amos, 1)
+    compact(store, 2)
+    advance(amos, 2)
+    checkpoint = store.checkpoint_wal
+    observed = []
+
+    def pinned():
+        assert store.writer_status()["active_lane"] is None
+        assert not store.conn.in_transaction
+        observed.append((len(store.list_live_events()), checkpoint()["status"]))
+
+    monkeypatch.setattr(store, "checkpoint_wal", pinned)
+    with closing(Amos(store.path)) as reader, reader.store.read_snapshot():
+        assert len(reader.store.list_live_events()) == 2
+        compact(store, 2)
+        assert observed == [(0, "deferred")]
+        assert len(reader.store.list_live_events()) == 2
+    assert checkpoint()["status"] == "completed"
+    assert amos.verify_journal_chain()["status"] == amos.verify_replay()["status"] == "ok"
+
+
+def test_publication_rechecks_versions_before_publishing_event_locations(amos, monkeypatch):
+    store = amos.store
+    enable(store)
+    advance(amos, 1)
+    advance(amos, 2)
+    stage = journal_chunks.stage
+
+    def change_version(store, value, **kwargs):
+        archive = stage(store, value, **kwargs)
+        if not isinstance(value, list):
+            # Keep event IDs and checksums in the same order but invalidate the range.
+            with store.transaction() as conn:
+                conn.execute("UPDATE amos_event_journal SET graph_version=2 WHERE graph_version=3")
+        return archive
+
+    monkeypatch.setattr(journal_chunks, "stage", change_version)
+    result = store.compact_journal_segment(min_events=1, retain_tail_events=0, incremental=True)
+    assert result["reason"] == "journal_segment_changed_before_publish"
+    assert len(store.list_live_events()) == 4
+    assert store.latest_journal_snapshot() is None
+    assert not store.conn.execute("SELECT 1 FROM amos_journal_segment_events").fetchone()
+    assert not store.conn.execute("SELECT 1 FROM amos_journal_pins").fetchone()
 
 
 def test_seals_preserve_all_revisions_across_restart(tmp_path):

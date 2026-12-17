@@ -49,6 +49,12 @@ separately from worker settings. Each client owns its
 | `--transaction-captures` | Allows a guarded project transaction to include a keyed evidence capture. This is independent of maintenance. Clients must [negotiate the capability](developer-guide.md#atomic-writes-and-retries). |
 | `--checkpoint-every N` or `--checkpoint-changes N` | Optionally attempt early passive WAL checkpoints after writer admissions or changed rows. Select at most one positive trigger. SQLite automatic checkpoints remain enabled. |
 
+With `--partition-journal`, only the journal worker connection uses a
+4,096-page automatic WAL checkpoint threshold. The worker requests a passive
+checkpoint after publication even when both early checkpoint options are off.
+Large transactions can still trigger an automatic checkpoint during commit.
+Foreground connections keep their normal threshold and synchronous mode.
+
 To go back to scheduled policy alone, drain work and restart without any
 switch that enables continuous workers. Leave transaction captures enabled
 while clients depend on them. Changing worker flags does not convert the

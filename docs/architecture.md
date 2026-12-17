@@ -149,15 +149,19 @@ worker completions.
 AMOS appends live events and later moves a verified prefix into compressed
 segments. A snapshot represents replay state through a specific event and
 checksum. The [v2 codec](../src/amos/journal_chunks.py) stores manifests and
-content-addressed chunks. Publication pins referenced chunks, checks the
-selected range and updates the archive and live tail atomically. Unreferenced
-chunks can be collected after publication.
+content-addressed chunks. A partial index covers only segments with retained
+payloads. The worker prepares event locations and receipts before requesting
+the writer. It then rechecks the prior snapshot and the selected event IDs,
+checksums and graph versions. One transaction pins the referenced chunks,
+publishes the segment and snapshot, retires older payloads and removes the
+published events from the live tail.
 
 The worker stages or deletes up to 32 chunks and 1 MiB of compressed
 payload per transaction. A larger chunk gets its own transaction. Cleanup
 selects recent unpinned chunks before requesting the writer and rechecks each
-pin at deletion. The partitioned worker can run a passive WAL checkpoint
-between batches, after releasing the writer. Publication remains atomic.
+pin at deletion. The partitioned worker releases the writer before requesting
+a passive WAL checkpoint after publication. It can also checkpoint between
+large staging or cleanup batches. A reader may defer some checkpoint work.
 
 The continuous journal worker can extend eligible snapshots with changes.
 Partitioning seals the changing suffix after 16 steps or a 1 MiB target,

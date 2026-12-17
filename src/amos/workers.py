@@ -41,8 +41,13 @@ class ContinuousMaintenance:
                 if native_lsa and name == "model":
                     self._services[name].indexes.native_lsa = True
                 if (bounded or partition_journal) and name == "journal":
-                    self._services[name].store.journal_proofs = {}
-                    self._services[name].store.partition_journal = partition_journal
+                    store = self._services[name].store
+                    store.journal_proofs = {}
+                    store.partition_journal = partition_journal
+                    if partition_journal:
+                        # Leave room for a typical publication to finish before
+                        # its passive checkpoint. Keep an automatic fallback.
+                        store.conn.execute("PRAGMA wal_autocheckpoint=4096")
                 self._stats[name] = dict(
                     runs=0, completed=0, errors=0, deferred=0,
                     stale=0, running=False, last_ms=0, max_ms=0,

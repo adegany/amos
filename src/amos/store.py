@@ -1078,6 +1078,11 @@ class SQLiteStore:
                 "ALTER TABLE amos_journal_segments "
                 "ADD COLUMN payload_pruned_at TEXT"
             )
+        # Only the retained tail participates in publication and retirement.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_journal_retained "
+            "ON amos_journal_segments(end_graph_version) WHERE payload_retained=1"
+        )
 
     def _migrate_edge_derivation(self, conn: sqlite3.Connection) -> None:
         """Add explicit edge provenance and classify legacy rows for migration."""
@@ -4511,7 +4516,7 @@ class SQLiteStore:
             # Only decode older segments whose payloads will actually be pruned.
             retained = self.conn.execute(
                 "SELECT segment_id FROM amos_journal_segments "
-                "WHERE payload_retained=1 ORDER BY start_graph_version"
+                "WHERE payload_retained=1 ORDER BY end_graph_version"
             ).fetchall()
             retiring = max(0, len(retained) + 1 - retain_full_segments)
             retained_segment_events = {
@@ -4638,8 +4643,10 @@ class SQLiteStore:
                 prepared.append((receipt, canonical_json(receipt["compact_payload"])))
             prepared_receipts_by_segment[retained_id] = prepared
         expected_rows = [
-            (str(event["event_id"]), str(event["checksum"])) for event in selected
+            (event["event_id"], event["checksum"], event["graph_version"])
+            for event in selected
         ]
+        locations = [(event_id, segment_id, version) for event_id, _, version in expected_rows]
 
         with self.transaction(lane="maintenance") as conn:
             if can_publish is not None and not can_publish():
@@ -4666,17 +4673,14 @@ class SQLiteStore:
                 }
             current_rows = conn.execute(
                 """
-                SELECT event_id, checksum
+                SELECT event_id, checksum, graph_version
                 FROM amos_event_journal
                 WHERE graph_version BETWEEN ? AND ?
                 ORDER BY graph_version ASC
                 """,
                 (start_version, end_version),
             ).fetchall()
-            if [
-                (str(row["event_id"]), str(row["checksum"]))
-                for row in current_rows
-            ] != expected_rows:
+            if [tuple(row) for row in current_rows] != expected_rows:
                 return {
                     "status": "stale",
                     "reason": "journal_segment_changed_before_publish",
@@ -4721,10 +4725,7 @@ class SQLiteStore:
                     event_id, segment_id, graph_version
                 ) VALUES (?, ?, ?)
                 """,
-                [
-                    (event["event_id"], segment_id, int(event["graph_version"]))
-                    for event in selected
-                ],
+                locations,
             )
             conn.execute(
                 """
@@ -4817,6 +4818,10 @@ class SQLiteStore:
                 )
             self._set_meta(conn, "last_journal_compaction_at", created_at)
 
+        # Give the journal connection the first chance to copy committed
+        # frames back to the database, outside writer admission.
+        if self.partition_journal and not self.in_write_transaction:
+            self.checkpoint_wal()
         journal_chunks.collect(self)
         return {
             "status": "completed",
