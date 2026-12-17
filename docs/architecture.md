@@ -153,12 +153,24 @@ content-addressed chunks. Publication pins referenced chunks, checks the
 selected range and updates the archive and live tail atomically. Unreferenced
 chunks can be collected after publication.
 
+The worker stages or deletes up to 32 chunks and 1 MiB of compressed
+payload per transaction. A larger chunk gets its own transaction. Cleanup
+selects recent unpinned chunks before requesting the writer and rechecks each
+pin at deletion. The partitioned worker can run a passive WAL checkpoint
+between batches, after releasing the writer. Publication remains atomic.
+
 The continuous journal worker can extend eligible snapshots with changes.
 Partitioning seals the changing suffix after 16 steps or a 1 MiB target,
-allowing later snapshots to share sealed data. For stewardship, decay, cleanup,
-reference repair and projected retrieval feedback, the worker appends complete
-projections. When maintenance removes an atom or edge, it rewrites every map
-containing that ID at the same position in the new manifest. The old generation keeps its pins.
+allowing later snapshots to share sealed data. The sorted list of known edge
+IDs includes retired IDs. On a partitioned extension the worker splits this
+list at content-dependent boundaries, so an insertion can reuse unchanged
+chunks farther along the list. The manifest records the lengths and digests.
+Readers concatenate the same canonical JSON bytes.
+
+For stewardship, decay, cleanup, reference repair and projected retrieval
+feedback, the worker appends complete projections. When maintenance removes
+an atom or edge, it rewrites every map containing that ID at the same
+position in the new manifest. The old generation keeps its pins.
 The worker caches map keys with verified chunk digests and checks the compressed
 bytes again on each pass. Direct deletion, legacy feedback that needs a prior edge,
 unsupported edits and manifest limits can still require a full rebuild. Both paths

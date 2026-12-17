@@ -21,6 +21,8 @@ TOTAL_LIMIT = 32 * 1024**3
 # Partition boundaries are part of the recovery layout. Keep them stable.
 PARTITION_TARGET = 1024**2
 PARTITION_STEPS = 16
+# Cap compressed payload per writer turn, except for one indivisible part.
+WRITE_BATCH_BYTES = 1024**2
 VERIFY_SLICE_BYTES = 8 * 1024**2
 VERIFY_SLICE_SECONDS = 0.020
 
@@ -290,9 +292,38 @@ def _groups(value, *, extending=False):
             yield "map", section, bytes(buf) + b"}"
 
 
-def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Archive:
+def _parts(raw, *, edge_ids):
+    """Keep the sorted ID list byte-identical while localizing insertions."""
+    anchor = b'00",'
+    start = 0
+    while start < len(raw):
+        end = start + PART_BYTES
+        if edge_ids:
+            # A stable ID ends in two hex zeros about once per 256 IDs.
+            # Bound both part count and size even for arbitrary external IDs.
+            end = min(end, start + 128 * 1024)
+            split = raw.find(anchor, start + 32 * 1024, end)
+            if split >= 0:
+                end = split + len(anchor)
+        yield raw[start:end]
+        start = end
+
+
+def _after_batch(store, size):
+    # Large batches can trip SQLite's automatic checkpoint on the next
+    # foreground commit. Offer PASSIVE work after releasing the writer.
+    if (store.partition_journal and size >= WRITE_BATCH_BYTES // 2
+            and not store.in_write_transaction):
+        store.checkpoint_wal()
+    store.cooperative_maintenance_yield()
+
+
+def stage(
+    store, value, *, repair=False, prefix=None, encoded_groups=None, fixed_edge_parts=False,
+) -> Archive:
     groups = []
     keys = set()
+    split_ids = prefix is not None and prefix.sealed is not None and not fixed_edge_parts
     uncompressed = prefix.uncompressed if prefix else 0
     compressed = prefix.compressed if prefix else 0
     pending = {}
@@ -300,14 +331,14 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
 
     def flush():
         # Compression and verification stay outside writer admission.
-        # Stage at most 32 chunks or one part's worth of encoded data.
+        # An oversized part is staged on its own.
         if not pending:
             return
         statement = "INSERT INTO amos_journal_chunks VALUES(?,?) ON CONFLICT(digest) "
         statement += "DO UPDATE SET payload=excluded.payload" if repair else "DO NOTHING"
         with store.transaction(lane="maintenance") as conn:
             conn.executemany(statement, ((k, v[0]) for k, v in pending.items()))
-        store.cooperative_maintenance_yield()
+        _after_batch(store, buffered)
         for key, (_, length) in pending.items():
             _read(store.conn, key, length)
         pending.clear()
@@ -319,8 +350,8 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
         if len(raw) > GROUP_LIMIT or uncompressed > TOTAL_LIMIT:
             raise ValueError("journal exceeds recovery decode budget")
         parts = []
-        for start in range(0, len(raw), PART_BYTES):
-            part = raw[start : start + PART_BYTES]
+        edge_ids = split_ids and kind == "field" and name == "known_edge_ids"
+        for part in _parts(raw, edge_ids=edge_ids):
             key = sha256(part).hexdigest()
             if key in pending:
                 size = len(pending[key][0])
@@ -333,7 +364,7 @@ def stage(store, value, *, repair=False, prefix=None, encoded_groups=None) -> Ar
                 if len(encoded) > COMPRESSED_LIMIT:
                     raise ValueError("compressed journal chunk too large")
                 size = len(encoded)
-                if buffered + size > PART_BYTES or len(pending) >= 32:
+                if buffered + size > WRITE_BATCH_BYTES or len(pending) >= 32:
                     flush()
                     buffered = 0
                 pending[key] = encoded, len(part)
@@ -510,19 +541,39 @@ def upgrade(store):
         return {"codec": CODEC, "graph_version": store.graph_version(), **converted}
 
 
+def _delete_batches(rows, limit):
+    batch = []
+    size = 0
+    for key, length in rows:
+        if batch and (size + length > WRITE_BATCH_BYTES or len(batch) >= limit):
+            yield batch, size
+            batch, size = [], 0
+        batch.append((key,))
+        size += length
+    if batch:
+        yield batch, size
+
+
 def collect(store, limit=32):
     stop = time.monotonic() + 0.1
     while time.monotonic() < stop:
-        with store.transaction(lane="maintenance") as conn:
-            count = conn.execute(
-                """
-                DELETE FROM amos_journal_chunks WHERE digest IN (
-                    SELECT digest FROM amos_journal_chunks AS chunk
-                    WHERE NOT EXISTS (SELECT 1 FROM amos_journal_pins WHERE digest=chunk.digest)
-                    LIMIT ?
-                )""",
-                (limit,),
-            ).rowcount
-        if count < limit:
+        # Read recently retired chunks together. Release the read snapshot
+        # before admission, then recheck ownership in each delete.
+        with store.read_snapshot() as conn:
+            rows = conn.execute("""
+                SELECT digest, length(payload) FROM amos_journal_chunks AS chunk
+                WHERE NOT EXISTS (SELECT 1 FROM amos_journal_pins WHERE digest=chunk.digest)
+                ORDER BY rowid DESC LIMIT ?
+            """, (limit * 8,)).fetchall()
+        for batch, size in _delete_batches(rows, limit):
+            with store.transaction(lane="maintenance") as conn:
+                conn.executemany("""
+                    DELETE FROM amos_journal_chunks WHERE digest=? AND NOT EXISTS (
+                        SELECT 1 FROM amos_journal_pins WHERE digest=amos_journal_chunks.digest
+                    )
+                """, batch)
+            _after_batch(store, size)
+            if time.monotonic() >= stop:
+                return
+        if len(rows) < limit * 8:
             break
-        store.cooperative_maintenance_yield()

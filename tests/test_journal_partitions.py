@@ -4,7 +4,8 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -36,6 +37,101 @@ def manifest(store):
 def enable(store):
     store.journal_proofs = {}
     store.partition_journal = True
+
+
+def test_known_edge_parts_resynchronize_after_an_insertion(amos):
+    store = amos.store
+    ids = [f"edge_{n:020x}" for n in range(20_000)]
+    state = {"known_edge_ids": ids}
+    original = journal_chunks.stage(store, state)
+    enable(store)
+    prefix = journal_chunks.extendable(
+        store.conn,
+        {"codec": journal_chunks.CODEC, "state_blob": original.manifest,
+         "state_digest": original.checksum},
+        [], partitioned=True,
+    )
+    assert prefix.known_edges == ids
+    before = journal_chunks.stage(store, state, prefix=prefix)
+    changed = {"known_edge_ids": sorted([*ids, 'custom"00",β'])}
+    after = journal_chunks.stage(store, changed, prefix=prefix)
+    assert len(before.keys) > 4
+    assert len(after.keys - before.keys) == 1
+    assert journal_chunks.read(store.conn, after.manifest, after.checksum) == changed
+
+    # External IDs need no particular suffix. Retain the codec's hard limit
+    # even if a single ID crosses several parts.
+    raw = b"x" * (journal_chunks.PART_BYTES + 1)
+    parts = list(journal_chunks._parts(raw, edge_ids=True))
+    assert max(map(len, parts)) <= 128 * 1024
+    assert b"".join(parts) == raw
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_corrupt_manifest_recovers_both_id_layouts_without_worker_flags(amos, monkeypatch, fixed):
+    store = amos.store
+    enable(store)
+    retired = [{"edge_id": f"edge_{n:020x}", "deleted": True} for n in range(5000)]
+    with store.transaction() as conn:
+        store.append_event(conn, actor="test", event_type="steward_run",
+                           payload={"projected_edges": retired})
+    compact(store, 1)
+    advance(amos, 1)
+    with monkeypatch.context() as patch:
+        if fixed:
+            patch.setattr(journal_chunks, "stage", partial(journal_chunks.stage, fixed_edge_parts=True))
+        result = compact(store, 2)
+    assert result["snapshot_build"] == "partition_extend"
+    parts = next(parts for _, key, parts in manifest(store)["groups"] if key == "known_edge_ids")
+    assert (len(parts) == 1) == fixed
+    with store.transaction() as conn:
+        conn.execute("UPDATE amos_journal_snapshots SET state_blob=X'00' WHERE snapshot_id=?",
+                     (result["snapshot_id"],))
+    store.partition_journal = False
+    assert store.restore_latest_snapshot()["status"] == "restored"
+    state = store.latest_journal_snapshot()["state"]
+    assert state["known_edge_ids"] == [edge["edge_id"] for edge in retired]
+    assert state == store.recover_previous_snapshot()["state"]
+
+
+def test_chunk_writes_bound_bytes_and_checkpoint_outside_admission(amos, monkeypatch):
+    store = amos.store
+    enable(store)
+    monkeypatch.setattr(journal_chunks, "WRITE_BATCH_BYTES", 256)
+    transaction = store.transaction
+    batches, checkpoints = [], []
+
+    def usage(conn):
+        return conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM amos_journal_chunks"
+        ).fetchone()
+
+    @contextmanager
+    def measure(**options):
+        with transaction(**options) as conn:
+            count, size = usage(conn)
+            yield conn
+            new_count, new_size = usage(conn)
+            batches.append((new_count - count, new_size - size))
+
+    def checkpoint():
+        assert not store.in_write_transaction and not store.conn.in_transaction
+        checkpoints.append(len(batches))
+
+    monkeypatch.setattr(store, "transaction", measure)
+    monkeypatch.setattr(store, "checkpoint_wal", checkpoint)
+    events = [{"event_id": str(n), "text": sha256(str(n).encode()).hexdigest()}
+              for n in range(8)]
+    events.append({"event_id": "large", "text": "".join(e["text"] for e in events)})
+    archive = journal_chunks.stage(store, events)
+    assert journal_chunks.read(store.conn, archive.manifest, archive.checksum) == events
+    assert sum(n for n, _ in batches) == len(events)
+    assert any(n == 1 and size > 256 for n, size in batches)
+    journal_chunks.collect(store, limit=2)
+    assert sum(n for n, _ in batches) == 0
+    assert all(1 <= abs(n) <= 2 and (abs(size) <= 256 or abs(n) == 1)
+               for n, size in batches)
+    assert checkpoints == [i for i, (_, size) in enumerate(batches, 1) if abs(size) >= 128]
 
 
 def test_option_is_private_to_the_journal_worker(tmp_path):

@@ -4123,9 +4123,13 @@ class SQLiteStore:
                 selected, initial_state={"known_edge_ids": prefix.known_edges},
                 migrated_edge_derivation=migrated_edge_derivation,
             )
-            archive = journal_chunks.stage(
-                self, serializable_replay_state(delta), prefix=prefix, repair=True,
-            )
+            state = serializable_replay_state(delta)
+            archive = journal_chunks.stage(self, state, prefix=prefix, repair=True)
+            if partitioned and archive.checksum != expected["state_digest"]:
+                # Earlier v2 partitions used fixed cuts for the sorted ID list.
+                archive = journal_chunks.stage(
+                    self, state, prefix=prefix, repair=True, fixed_edge_parts=True,
+                )
             if archive.checksum == expected["state_digest"]:
                 break
         if not archive or archive.checksum != expected["state_digest"]:

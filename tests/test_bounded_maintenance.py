@@ -234,7 +234,9 @@ def test_segment_probe_uses_an_independent_copy(amos, tmp_path):
     assert amos.store.graph_version() == version and saved == path.read_bytes()
 
 
-def test_probe_collector_rechecks_late_pins_and_competing_deletes(amos, monkeypatch):
+@pytest.mark.parametrize("probe", [False, True])
+def test_collector_rechecks_late_pins_and_competing_deletes(amos, monkeypatch, probe):
+    from amos import journal_chunks
     from benchmarks.journal_probe import prefetch_collect
 
     store = amos.store
@@ -253,7 +255,7 @@ def test_probe_collector_rechecks_late_pins_and_competing_deletes(amos, monkeypa
             yield conn
 
     monkeypatch.setattr(store, "transaction", race)
-    prefetch_collect(store)
+    (prefetch_collect if probe else journal_chunks.collect)(store)
     assert {r[0] for r in store.conn.execute("SELECT digest FROM amos_journal_chunks")} == {
         "new-pin", "existing"
     }

@@ -170,8 +170,11 @@ successfully after reporting a failed check. Require `journal.status` and
   and WAL. Investigate a copy. The [recovery tests](../tests/test_scale_recovery.py)
   show how the store can reconstruct a damaged latest snapshot using
   an intact predecessor and intervening segment. The store checks the
-  expected digest before restoration. This is a targeted Python recovery path,
-  separate from `upgrade-journal`. No automatic downgrade is provided.
+  expected digest before restoration. Use this release or a compatible newer
+  build for repair. Older v2 readers can read an intact manifest but may
+  be unable to reproduce its edge-ID chunk boundaries if the manifest is
+  damaged. The repair path accepts both fixed and content-dependent boundaries
+  and runs separately from `upgrade-journal`. No automatic downgrade is provided.
 
 An independent restore returns to the backup's point in time. Reconcile
 later writes and deletions before resuming. Payload-level audits beyond
