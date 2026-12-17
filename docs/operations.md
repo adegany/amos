@@ -55,6 +55,12 @@ checkpoint after publication even when both early checkpoint options are off.
 Large transactions can still trigger an automatic checkpoint during commit.
 Foreground connections keep their normal threshold and synchronous mode.
 
+Incremental journal publication applies `edge_committed` projections in order.
+A `maintenance_distillation_run` records the outcome of those commits without
+applying them again. The partitioned worker removes retired edges from every
+older projection but remembers their IDs, so a duplicate insert cannot bring
+them back. Legacy feedback that needs the prior edge still requires full replay.
+
 To go back to scheduled policy alone, drain work and restart without any
 switch that enables continuous workers. Leave transaction captures enabled
 while clients depend on them. Changing worker flags does not convert the

@@ -84,16 +84,25 @@ def _removals(events, partitioned):
     removed = defaultdict(set)
     for event in events:
         kind, payload = event["event_type"], event["payload"]
-        if kind in {
-            "memory_transaction_committed", "evidence_captured", "atom_committed",
-            "memories_distilled", "memory_policy_run",
-        }:
+        # Distillation commits each projection separately. Its run record
+        # carries only a summary, just like the enclosing policy receipt.
+        if kind in {"maintenance_distillation_run", "memory_policy_run", "evidence_captured"}:
+            continue
+        if kind in {"memory_transaction_committed", "atom_committed", "memories_distilled"}:
             if any(a.get("deleted") for a in payload.get("projected_atoms", ())):
                 return None
             continue
         if kind == "storage_cleanup_run" and not any(
             payload.get(k) for k in ("projected_atoms", "projected_edges", "tombstones")
         ):
+            continue
+        if kind == "edge_committed":
+            # Full replay upserts only projected edges for this event.
+            for edge in payload.get("projected_edges", ()):
+                if edge.get("deleted"):
+                    if not partitioned:
+                        return None
+                    removed["edges"].add(str(edge["edge_id"]))
             continue
         if not partitioned or kind not in {
             "steward_run", "decay_policy_applied", "storage_cleanup_run",

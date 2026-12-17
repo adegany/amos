@@ -461,21 +461,31 @@ def test_graph_neighbor_window_matches_scan_without_loading_unrelated_rows(amos,
 def test_smp_resolves_tokens_and_vectors_once_per_atom_per_pass(amos, monkeypatch):
     for n in range(30):
         add(amos, f"item-{n}")
+    # Retired records lack a stored index but remain part of the link window.
+    amos.archive_atom("item-0")
     service = amos.stewardship
-    original = service._atom_search_index
+    original = service._link_tokens
+    expected_terms = {
+        atom["id"]: set(amos.indexes._atom_search_index(atom)["tokens"])
+        for atom in amos.store.list_atoms_filtered()
+    }
+    monkeypatch.setattr(amos.indexes, "_search_index_for_atom",
+                        lambda atom: pytest.fail("rebuilt a vector for lexical overlap"))
     encode = service.smp.encode
     terms = Counter()
     vectors = Counter()
 
-    def index(atom, **options):
+    def index(atom):
         terms[atom["id"]] += 1
-        return original(atom, **options)
+        resolved = original(atom)
+        assert resolved == expected_terms[atom["id"]]
+        return resolved
 
     def vector(atom):
         vectors[atom["id"]] += 1
         return encode(atom)
 
-    monkeypatch.setattr(service, "_atom_search_index", index)
+    monkeypatch.setattr(service, "_link_tokens", index)
     monkeypatch.setattr(service.smp, "encode", vector)
     yields = []
     monkeypatch.setattr("amos.stewardship_service.sleep", yields.append)
@@ -558,3 +568,35 @@ def test_worker_checkpoints_only_after_releasing_changed_snapshot(amos, monkeypa
         assert store.get_atom("later") and store.graph_version() == prior + 1
         assert store.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == limit > 0
         assert amos.verify_replay()["status"] == "ok"
+
+
+def test_pruning_rechecks_each_batch_and_skips_empty_writes(amos, monkeypatch):
+    store = amos.store
+    for key in ("a", "b", "c", "d"):
+        amos.commit_atom({
+            "id": key, "type": "belief", "health_status": "stale",
+            "payload": {"claim": "indexed"},
+        })
+    prune = amos.indexes._prune_hot_index
+    transaction = store.transaction
+    admissions = []
+    with closing(Amos(store.path)) as foreground:
+        @contextmanager
+        def interleaved(**options):
+            assert not store.in_read_snapshot
+            admissions.append(len(admissions))
+            if len(admissions) == 2:
+                foreground.update_atom("b", set_fields={"health_status": "healthy"})
+            with transaction(**options) as conn:
+                yield conn
+
+        monkeypatch.setattr(store, "transaction", interleaved)
+        result = prune({}, write_batch_size=1, max_atoms=3)
+        assert len(admissions) == 3
+        assert result["rows"] == result["atom_count"] == result["write_batch_count"] == 2
+        assert set(store.candidate_atom_ids_for_tokens(["indexed"])) == {"b", "d"}
+        assert prune({}, write_batch_size=1)["atom_count"] == 1
+        assert prune({}, write_batch_size=1)["atom_count"] == 0
+        assert len(admissions) == 4
+        assert set(store.candidate_atom_ids_for_tokens(["indexed"])) == {"b"}
+    assert amos.verify_replay()["status"] == "ok"

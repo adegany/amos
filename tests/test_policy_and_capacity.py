@@ -1799,7 +1799,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
     original_prune = amos.store.prune_atom_text_index
     late_published = False
 
-    def publish_late_lease(conn, **kwargs):
+    def publish_late_lease(**kwargs):
         nonlocal late_published
         if not late_published:
             late_published = True
@@ -1809,7 +1809,7 @@ def test_storage_cleanup_preserves_external_reference_leases(
                 scope={},
                 replace=False,
             )
-        return original_prune(conn, **kwargs)
+        return original_prune(**kwargs)
 
     monkeypatch.setattr(
         amos.store,

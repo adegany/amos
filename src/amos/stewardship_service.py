@@ -25,6 +25,9 @@ from .maintenance import (
 from .schemas import digest, normalize_atom, normalize_relation, stable_id, utc_now
 
 
+_LINK_LIMIT = 24
+
+
 class StewardshipService:
     def __init__(
         self,
@@ -41,7 +44,7 @@ class StewardshipService:
         self.commit_atom = mutations.commit_atom
         self.delete_atom = mutations.delete_atom
         self._attach_search_index = indexes._attach_search_index
-        self._atom_search_index = indexes._atom_search_index
+        self._link_tokens = indexes._link_tokens
         self._sync_smp_vector_model = indexes._sync_smp_vector_model
         self._archive_atom_projection = graph._archive_atom_projection
         self._structured_duplicate_key = graph._structured_duplicate_key
@@ -507,13 +510,17 @@ class StewardshipService:
                 return
             # Give foreground threads returning from SQLite a chance to run
             # during the worker's CPU-bound encoding and link comparisons.
-            for n, atom in enumerate(atoms, 1):
+            for atom in atoms:
                 yield atom
-                if n % 4 == 0:
-                    sleep(0)
+                sleep(0)
 
         tokens = {}
-        vectors = {a["id"]: self.smp.encode(a) for a in scoring_atoms()} if len(atoms) > 1 else {}
+        vectors = {}
+        if len(atoms) > 1:
+            for atom in scoring_atoms():
+                vectors[atom["id"]] = self.smp.encode(atom)
+                if len(atoms) > _LINK_LIMIT + 1:
+                    tokens[atom["id"]] = self._link_tokens(atom)
         links = []
         for index, atom in enumerate(scoring_atoms()):
             links.extend(
@@ -543,35 +550,24 @@ class StewardshipService:
         }
 
 
+    @staticmethod
     def _smp_link_candidates(
-        self,
         atom: Mapping[str, Any],
         candidates: Sequence[Mapping[str, Any]],
         tokens: dict[str, set[str]],
-        *,
-        limit: int = 24,
     ) -> list[Mapping[str, Any]]:
-        if len(candidates) <= limit:
+        if len(candidates) <= _LINK_LIMIT:
             return list(candidates)
-
-        def terms(record):
-            key = record["id"]
-            if key not in tokens:
-                # Lexical overlap only needs tokens from the current search
-                # schema. The published model changes the vector alone.
-                tokens[key] = set(self._atom_search_index(record, allow_stale=True)["tokens"])
-            return tokens[key]
-
-        atom_tokens = terms(atom)
+        atom_tokens = tokens[atom["id"]]
         scored = []
         for candidate in candidates:
-            overlap = len(atom_tokens.intersection(terms(candidate)))
+            overlap = len(atom_tokens.intersection(tokens[candidate["id"]]))
             same_type = 1 if candidate.get("type") == atom.get("type") else 0
             if overlap <= 0 and not same_type:
                 continue
             scored.append((same_type, overlap, str(candidate.get("updated_at") or ""), candidate))
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        return [item[3] for item in scored[:limit]]
+        return [item[3] for item in scored[:_LINK_LIMIT]]
 
 
     def run_steward(

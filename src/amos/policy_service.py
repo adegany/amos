@@ -53,6 +53,7 @@ class PolicyService:
         self.distill_memories = mutations.distill_memories
         self._attach_search_index = indexes._attach_search_index
         self._rebuild_derived_indexes = indexes._rebuild_derived_indexes
+        self._prune_hot_index = indexes._prune_hot_index
         self._invalidate_packet_cache = indexes._invalidate_packet_cache
         self._active_superseded_refs = graph._active_superseded_refs
         self._memory_identity_digest = graph._memory_identity_digest
@@ -2214,63 +2215,17 @@ class PolicyService:
         independent_cleanup: bool,
         write_batch_size: int,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        index_lifecycle_states: list[str] = []
-        if cleanup.get("remove_archived_from_hot_index", True):
-            index_lifecycle_states.append("archived")
-        if cleanup.get("remove_superseded_from_hot_index", True):
-            index_lifecycle_states.append("superseded")
-        index_health_statuses = (
-            ["stale"] if cleanup.get("remove_stale_from_hot_index", True) else []
-        )
         compact_after = cleanup.get(
             "pressure_compact_idempotency_after_seconds"
             if pressure_triggered
             else "compact_idempotency_after_seconds"
         )
 
-        # Derived-index pruning is bounded by atom and yields between batches.
-        # Keep it separate from canonical deletion batches so clients can enter
-        # the FIFO between every maintenance phase.
-        index_prune = {
-            "status": "completed",
-            "rows": 0,
-            "atom_count": 0,
-            "write_batch_size": write_batch_size,
-            "write_batch_count": 0,
-            "lifecycle_states": index_lifecycle_states,
-            "health_statuses": index_health_statuses,
-        }
-        remaining_prune_atoms = max(
-            0,
-            int(cleanup.get("max_index_prune_atoms_per_tick", 512) or 0),
+        limit = max(0, int(cleanup.get("max_index_prune_atoms_per_tick", 512) or 0))
+        index_prune = self._prune_hot_index(
+            cleanup, write_batch_size=write_batch_size, max_atoms=limit,
         )
-        while remaining_prune_atoms > 0:
-            prune_batch_size = min(write_batch_size, remaining_prune_atoms)
-            with self.store.transaction() as conn:
-                pruned = self.store.prune_atom_text_index(
-                    conn,
-                    lifecycle_states=index_lifecycle_states,
-                    health_statuses=index_health_statuses,
-                    max_atoms=prune_batch_size,
-                )
-            if pruned.get("status") == "skipped":
-                index_prune = {
-                    **pruned,
-                    "write_batch_size": write_batch_size,
-                    "write_batch_count": 0,
-                }
-                break
-            pruned_atoms = int(pruned.get("atom_count", 0) or 0)
-            index_prune["rows"] += int(pruned.get("rows", 0) or 0)
-            index_prune["atom_count"] += pruned_atoms
-            if pruned_atoms:
-                index_prune["write_batch_count"] += 1
-            remaining_prune_atoms -= pruned_atoms
-            if pruned_atoms < prune_batch_size:
-                break
-        index_prune["limit_reached"] = remaining_prune_atoms == 0 and bool(
-            index_prune.get("atom_count")
-        )
+        index_prune["limit_reached"] = limit > 0 and index_prune["atom_count"] == limit
 
         if compact_after is None or independent_cleanup:
             idempotency = {

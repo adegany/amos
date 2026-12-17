@@ -211,12 +211,12 @@ def _content_token(token: str, reference: re.Pattern[str]) -> bool:
     return True
 
 
-def _semantic_tokens(raw_tokens: Collection[str], reference: re.Pattern[str]) -> list[str]:
+def _semantic_tokens(raw_tokens: Collection[str], reference: re.Pattern[str]) -> set[str]:
     expanded = set(raw_tokens)
     for token in raw_tokens:
         if "_" in token:
             expanded.update(token.split("_"))
-    return sorted(token for token in expanded if _content_token(token, reference))
+    return {token for token in expanded if _content_token(token, reference)}
 
 
 class IndexService:
@@ -290,9 +290,9 @@ class IndexService:
         counts = Counter(tokenize(text))
         return {
             "text": text,
-            "tokens": _semantic_tokens(counts, self._reference_token),
+            "tokens": sorted(_semantic_tokens(counts, self._reference_token)),
             "negative_text": negative_text,
-            "negative_tokens": _semantic_tokens(set(tokenize(negative_text)), self._reference_token),
+            "negative_tokens": sorted(_semantic_tokens(set(tokenize(negative_text)), self._reference_token)),
             "negative_phrases": [
                 str(item).strip().lower()
                 for item in phrases
@@ -323,79 +323,73 @@ class IndexService:
         return indexed
 
 
-    def _atom_search_index(
-        self, atom: Mapping[str, Any], *, allow_stale: bool = False
-    ) -> dict[str, Any]:
+    @staticmethod
+    def _stored_index(atom: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        refs = atom.get("index_refs")
+        stored = refs.get(SEARCH_INDEX_REF) if isinstance(refs, Mapping) else None
+        if (
+            isinstance(stored, Mapping)
+            and stored.get("search_schema") == SEARCH_INDEX_SCHEMA
+            and isinstance(stored.get("text"), str)
+            and isinstance(stored.get("tokens"), list)
+            and isinstance(stored.get("vector"), list)
+        ):
+            return stored
+        return None
+
+    def _link_tokens(self, atom: Mapping[str, Any]) -> set[str]:
+        """Lexical overlap is independent of the published vector generation."""
+        stored = self._stored_index(atom)
+        if stored is not None:
+            return set(map(str, stored["tokens"]))
+        values, _, _ = self._search_inputs(atom)
+        return _semantic_tokens(set(tokenize(self._search_text_for_value(values))), self._reference_token)
+
+    def _atom_search_index(self, atom: Mapping[str, Any]) -> dict[str, Any]:
         memo = self.store.snapshot_indexes()
-        if memo is None or allow_stale:
-            return self._resolve_index(atom, allow_stale=allow_stale)
+        if memo is None:
+            return self._resolve_index(atom)
         key = (id(atom), self._smp_vector_model_generation)
         if key not in memo:
             # Hold the object so a different candidate cannot reuse its id.
-            memo[key] = (atom, self._resolve_index(atom, allow_stale=False))
+            memo[key] = (atom, self._resolve_index(atom))
         return memo[key][1]
 
-    def _resolve_index(self, atom, *, allow_stale):
-        index_refs = atom.get("index_refs", {})
-        if isinstance(index_refs, Mapping):
-            stored = index_refs.get(SEARCH_INDEX_REF)
-            if isinstance(stored, Mapping):
-                text = stored.get("text")
-                tokens = stored.get("tokens")
-                vector = stored.get("vector")
-                search_schema = stored.get("search_schema")
-                if (
-                    search_schema == SEARCH_INDEX_SCHEMA
-                    and isinstance(text, str)
-                    and isinstance(tokens, list)
-                    and isinstance(vector, list)
-                ):
-                    index = {
-                        "text": text,
-                        "tokens": [str(token) for token in tokens],
-                        "vector": [float(value) for value in vector],
-                        "negative_text": str(stored.get("negative_text") or ""),
-                        "negative_tokens": [
-                            str(token)
-                            for token in stored.get("negative_tokens", []) or []
-                        ],
-                        "negative_phrases": [
-                            str(phrase)
-                            for phrase in stored.get("negative_phrases", []) or []
-                        ],
-                        "vector_model": dict(stored.get("vector_model") or {}),
-                    }
-                    stale = not self.smp._stored_vector_matches(stored)
-                    if stale and not allow_stale and self._smp_vector_model_generation is None:
-                        return self._search_index_for_atom(atom)
-                    if stale and not allow_stale:
-                        # The text and lexical features already use this schema.
-                        # Only the vector depends on the published generation.
-                        model = self.smp.vector_model_info()
-                        values, _, _ = self._search_inputs(atom)
-                        text = self._search_text_for_value(values).lower()
-                        index["text"] = text
-                        key = (
-                            self.store._runtime_key,
-                            model["fingerprint"],
-                            self.smp.processor_id,
-                            self.smp.processor_version,
-                            SEARCH_INDEX_SCHEMA,
-                            atom.get("id"),
-                            atom.get("version"),
-                            hashlib.sha256(
-                                text.encode("utf-8", "surrogatepass")
-                            ).digest(),
-                        )
-                        index["vector"] = self._vector_model_snapshots.vector(
-                            key, lambda: self.smp.encode(text)
-                        )
-                        index["vector_model"] = model
-                    elif stale:
-                        index["vector_stale"] = True
-                    return index
-        return self._search_index_for_atom(atom)
-
+    def _resolve_index(self, atom):
+        stored = self._stored_index(atom)
+        if stored is None:
+            return self._search_index_for_atom(atom)
+        if self.smp._stored_vector_matches(stored):
+            text = stored["text"]
+            vector = [float(value) for value in stored["vector"]]
+            model = dict(stored.get("vector_model") or {})
+        elif self._smp_vector_model_generation is None:
+            return self._search_index_for_atom(atom)
+        else:
+            # Lexical features still use this schema. Refresh only the vector.
+            model = self.smp.vector_model_info()
+            values, _, _ = self._search_inputs(atom)
+            text = self._search_text_for_value(values).lower()
+            key = (
+                self.store._runtime_key,
+                model["fingerprint"],
+                self.smp.processor_id,
+                self.smp.processor_version,
+                SEARCH_INDEX_SCHEMA,
+                atom.get("id"),
+                atom.get("version"),
+                hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest(),
+            )
+            vector = self._vector_model_snapshots.vector(key, lambda: self.smp.encode(text))
+        return {
+            "text": text,
+            "tokens": [str(token) for token in stored["tokens"]],
+            "vector": vector,
+            "negative_text": str(stored.get("negative_text") or ""),
+            "negative_tokens": [str(token) for token in stored.get("negative_tokens") or []],
+            "negative_phrases": [str(phrase) for phrase in stored.get("negative_phrases") or []],
+            "vector_model": model,
+        }
 
     def _prepare_committed_atom(self, atom: Mapping[str, Any]) -> dict[str, Any]:
         normalized = normalize_atom(atom)
@@ -514,6 +508,18 @@ class IndexService:
         return self.smp.vector_model_info()
 
 
+    def _prune_hot_index(self, cleanup, *, write_batch_size, max_atoms=None):
+        states = [
+            state for state in ("archived", "superseded")
+            if cleanup.get(f"remove_{state}_from_hot_index", True)
+        ]
+        return self.store.prune_atom_text_index(
+            lifecycle_states=states,
+            health_statuses=["stale"] if cleanup.get("remove_stale_from_hot_index", True) else [],
+            write_batch_size=write_batch_size,
+            max_atoms=max_atoms,
+        )
+
     def _rebuild_derived_indexes(
         self,
         *,
@@ -578,51 +584,7 @@ class IndexService:
         if online:
             pruned_index = {"status": "skipped", "reason": "scheduled_separately"}
         elif cleanup.get("enabled", True):
-            lifecycle_states: list[str] = []
-            if cleanup.get("remove_archived_from_hot_index", True):
-                lifecycle_states.append("archived")
-            if cleanup.get("remove_superseded_from_hot_index", True):
-                lifecycle_states.append("superseded")
-            health_statuses = ["stale"] if prune_stale else []
-            pruned_index = {
-                "status": "completed",
-                "rows": 0,
-                "atom_count": 0,
-                "write_batch_size": write_batch_size,
-                "write_batch_count": 0,
-                "lifecycle_states": lifecycle_states,
-                "health_statuses": health_statuses,
-            }
-            remaining_prune_atoms = max(
-                write_batch_size, self.store.atom_count(include_deleted=True)
-            )
-            while remaining_prune_atoms > 0:
-                prune_batch_size = min(
-                    write_batch_size, remaining_prune_atoms
-                )
-                with self.store.transaction() as conn:
-                    pruned = self.store.prune_atom_text_index(
-                        conn,
-                        lifecycle_states=lifecycle_states,
-                        health_statuses=health_statuses,
-                        max_atoms=prune_batch_size,
-                    )
-                if pruned.get("status") == "skipped":
-                    pruned_index = {
-                        **pruned,
-                        "write_batch_size": write_batch_size,
-                        "write_batch_count": 0,
-                    }
-                    break
-                pruned_atoms = int(pruned.get("atom_count", 0) or 0)
-                pruned_index["rows"] += int(pruned.get("rows", 0) or 0)
-                pruned_index["atom_count"] += pruned_atoms
-                if pruned_atoms:
-                    pruned_index["write_batch_count"] += 1
-                remaining_prune_atoms -= pruned_atoms
-                self.store.cooperative_maintenance_yield()
-                if pruned_atoms < prune_batch_size:
-                    break
+            pruned_index = self._prune_hot_index(cleanup, write_batch_size=write_batch_size)
 
         if repair_only:
             return {

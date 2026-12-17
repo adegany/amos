@@ -2180,62 +2180,61 @@ class SQLiteStore:
 
     def prune_atom_text_index(
         self,
-        conn: sqlite3.Connection,
         *,
-        lifecycle_states: list[str] | None = None,
-        health_statuses: list[str] | None = None,
+        lifecycle_states: list[str],
+        health_statuses: list[str],
+        write_batch_size: int,
         max_atoms: int | None = None,
     ) -> dict[str, Any]:
-        predicates = []
-        params: list[Any] = []
-        lifecycle_states = [str(item) for item in lifecycle_states or []]
-        health_statuses = [str(item) for item in health_statuses or []]
-        if lifecycle_states:
-            placeholders = ",".join("?" for _ in lifecycle_states)
-            predicates.append(f"a.lifecycle_state IN ({placeholders})")
-            params.extend(lifecycle_states)
-        if health_statuses:
-            placeholders = ",".join("?" for _ in health_statuses)
-            predicates.append(f"a.health_status IN ({placeholders})")
-            params.extend(health_statuses)
-        if not predicates:
-            return {
-                "status": "skipped",
-                "reason": "no_prune_criteria",
-                "rows": 0,
-                "atom_count": 0,
-            }
-        query = f"""
-            SELECT a.id AS atom_id FROM amos_atoms a
-            WHERE ({' OR '.join(predicates)})
-              AND EXISTS (SELECT 1 FROM amos_atom_text_index i WHERE i.atom_id=a.id)
-            ORDER BY a.id ASC
-            """
-        if max_atoms is not None:
-            query += " LIMIT ?"
-            params.append(max(0, int(max_atoms)))
-        atom_ids = [
-            str(row["atom_id"])
-            for row in conn.execute(query, tuple(params)).fetchall()
-        ]
-        if atom_ids:
-            cursor = conn.execute(
-                "DELETE FROM amos_atom_text_index WHERE atom_id IN ("
-                + ",".join("?" for _ in atom_ids)
-                + ")",
-                tuple(atom_ids),
-            )
-            deleted_rows = int(cursor.rowcount or 0)
-        else:
-            deleted_rows = 0
-        return {
-            "status": "completed",
-            "rows": deleted_rows,
-            "atom_count": len(atom_ids),
-            "lifecycle_states": lifecycle_states,
-            "health_statuses": health_statuses,
-            "max_atoms": max_atoms,
+        """Plan once on a read snapshot and recheck each batch under the writer."""
+        result = {
+            "status": "completed", "rows": 0, "atom_count": 0,
+            "write_batch_size": write_batch_size, "write_batch_count": 0,
         }
+        predicates = []
+        params = []
+        for field, values in (("lifecycle_state", lifecycle_states), ("health_status", health_statuses)):
+            if values:
+                predicates.append(f"a.{field} IN ({','.join('?' for _ in values)})")
+                params.extend(values)
+        if not predicates and max_atoms != 0:
+            return {**result, "status": "skipped", "reason": "no_prune_criteria"}
+        result.update(lifecycle_states=lifecycle_states, health_statuses=health_statuses)
+        if max_atoms == 0:
+            return result
+
+        eligible = f"""
+            WHERE ({" OR ".join(predicates)})
+              AND EXISTS (SELECT 1 FROM amos_atom_text_index i WHERE i.atom_id=a.id)
+        """
+        limit = -1 if max_atoms is None else max_atoms
+        with self.read_snapshot() as conn:
+            planned = [row[0] for row in conn.execute(
+                f"SELECT a.id FROM amos_atoms a {eligible} ORDER BY a.id LIMIT ?",
+                (*params, limit),
+            )]
+
+        for offset in range(0, len(planned), write_batch_size):
+            batch = planned[offset:offset + write_batch_size]
+            # Drive the query by ID, even when almost every atom is archived.
+            values = ",".join("(?)" for _ in batch)
+            with self.transaction() as conn:
+                current = [row[0] for row in conn.execute(f"""
+                    WITH batch(id) AS (VALUES {values})
+                    SELECT a.id FROM batch CROSS JOIN amos_atoms a ON a.id=batch.id
+                    {eligible}
+                """, (*batch, *params))]
+                if current:
+                    placeholders = ",".join("?" for _ in current)
+                    deleted = conn.execute(
+                        f"DELETE FROM amos_atom_text_index WHERE atom_id IN ({placeholders})",
+                        current,
+                    )
+                    result["rows"] += deleted.rowcount
+                    result["atom_count"] += len(current)
+                    result["write_batch_count"] += 1
+            self.cooperative_maintenance_yield()
+        return result
 
     def _atom_text_index_tokens(self, atom: Mapping[str, Any]) -> set[str]:
         tokens: set[str] = set()
@@ -3057,7 +3056,7 @@ class SQLiteStore:
                     UNION ALL
                     SELECT source_ref, target_ref FROM amos_retired_edges
                     """
-                ).fetchall()
+                )
             else:
                 rows = self.conn.execute(
                     """
@@ -3065,10 +3064,11 @@ class SQLiteStore:
                     FROM amos_edges
                     WHERE deleted = 0
                     """
-                ).fetchall()
-            for row in rows:
-                counts[str(row["source_ref"])] = counts.get(str(row["source_ref"]), 0) + 1
-                counts[str(row["target_ref"])] = counts.get(str(row["target_ref"]), 0) + 1
+                )
+            # Stream endpoints instead of holding a row object for every edge.
+            for source, target in rows:
+                counts[source] = counts.get(source, 0) + 1
+                counts[target] = counts.get(target, 0) + 1
         return counts
 
     def list_edges_for_refs(

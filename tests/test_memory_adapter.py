@@ -49,6 +49,8 @@ def test_projection_is_local_and_preserves_other_profiles(amos, tmp_path):
         original = catalog.commit_atom(atom)["atom"]
         index = catalog.indexes._atom_search_index(original)
         assert index["text"] == "wood drill"
+        assert catalog.indexes._link_tokens(original) == set(index["tokens"])
+        assert catalog.indexes._link_tokens(atom) == set(index["tokens"])
         assert index["negative_phrases"] == ["sheet metal"]
         assert index["negative_text"] == "sheet metal"
         ordinary = amos.indexes._search_index_for_atom(atom)

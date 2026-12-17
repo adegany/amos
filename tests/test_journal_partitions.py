@@ -497,3 +497,48 @@ def test_maintenance_delta_handles_removal_during_seal_and_legacy_feedback(amos,
     state = store.latest_journal_snapshot()["state"]
     assert state["edges"]["β"]["version"] == 3
     assert state == store.recover_previous_snapshot()["state"]
+
+
+def test_distiller_edges_extend_seal_and_recover(amos, monkeypatch):
+    store = amos.store
+    enable(store)
+    monkeypatch.setattr(journal_chunks, "PARTITION_STEPS", 1)
+    amos.commit_atom({"id": "keep", "type": "belief", "payload": {"claim": "unchanged"}})
+    compact(store, 1)
+
+    def emit(kind, **payload):
+        with store.transaction() as conn:
+            store.append_event(conn, event_type=kind, actor="test", payload=payload)
+
+    def publish(count, build="partition_seal"):
+        assert compact(store, count)["snapshot_build"] == build
+        state = store.latest_journal_snapshot()["state"]
+        assert state == store.recover_previous_snapshot()["state"]
+        assert set(state["atoms"]) == {"keep"}
+        assert state["known_edge_ids"] == ["link"]
+        return state["edges"]
+
+    edge = {"edge_id": "link", "relation": "rel:supports", "derivation": {"source": "test"}}
+    emit("edge_committed", edge=edge, projected_edges=[edge])
+    emit("maintenance_distillation_run", operation="run_maintenance_distiller", committed_count=1)
+    assert publish(2, "partition_extend") == {"link": edge}
+    replacement = {**edge, "version": 2}
+    emit("edge_committed", projected_edges=[replacement])
+    assert publish(1) == {"link": replacement}
+
+    # Remove both the sealed edge and the newer value in the closing suffix.
+    # An insert cannot resurrect a known ID. A subsequent upsert can.
+    emit("edge_committed", projected_edges=[{"edge_id": "link", "deleted": True}])
+    emit("memory_transaction_committed", projected_edges=[edge])
+    assert publish(2) == {}
+    emit("edge_committed", projected_edges=[replacement])
+    assert publish(1) == {"link": replacement}
+    emit("maintenance_distillation_run", committed_count=0)
+    assert publish(1) == {"link": replacement}
+    with store.transaction() as conn:
+        conn.execute("UPDATE amos_journal_snapshots SET state_blob=X'00' "
+                     "WHERE through_graph_version=?", (store.graph_version(),))
+    store.partition_journal = False
+    assert store.restore_latest_snapshot()["status"] == "restored"
+    assert store.latest_journal_snapshot()["state"]["edges"] == {"link": replacement}
+    assert amos.verify_journal_chain()["status"] == "ok"
