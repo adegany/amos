@@ -167,3 +167,38 @@ def test_online_cleanup_catches_up_despite_uninterrupted_foreground_activity(tmp
         assert all(service.store.get_atom(f"fresh-{i}") is not None for i in range(4))
     finally:
         service.close()
+
+
+def test_repeated_receipts_skip_writer_but_new_or_changed_receipts_persist(tmp_path):
+    service = Amos(tmp_path / 'receipts.db')
+    store = service.store
+
+    def writes():
+        return store.writer_status()['lane_timing']['read_effect']['count']
+
+    try:
+        ref = service.capture_event(source_type='test', source_ref='source',
+                                    payload={'text': 'example'})['evidence']['evidence_id']
+        packet = service.retrieve_evidence(ref, run_policy=False)['packet_id']
+        first = store.get_packet_feedback_receipt(packet)
+        before = writes()
+        service.retrieve_evidence_batch(evidence_ids=[ref])
+        assert writes() == before
+        assert store.get_packet_feedback_receipt(packet) == first
+
+        service.retrieve_evidence_batch(evidence_ids=[ref, 'missing'])
+        assert writes() == before + 1
+        assert store.get_packet_feedback_receipt(packet) == first
+        service.commit_atom({'id': 'another', 'type': 'semantic', 'payload': {'summary': 'new'}})
+        service.retrieve_evidence(ref, run_policy=False)
+        assert writes() == before + 2
+        assert store.get_packet_feedback_receipt(packet)['graph_version'] == store.graph_version()
+
+        with store.transaction() as conn:
+            conn.execute("UPDATE amos_retrieval_packet_receipts SET feedback_json='{}' WHERE packet_id=?",
+                         (packet,))
+        service.retrieve_evidence(ref, run_policy=False)
+        assert writes() == before + 3
+        assert store.get_packet_feedback_receipt(packet)['feedback_json'] == first['feedback_json']
+    finally:
+        service.close()

@@ -506,13 +506,22 @@ class SQLiteStore:
     ) -> None:
         if not record_read_effects():
             return
+        feedback = canonical_json(self._packet_feedback_projection(response))
+        # Receipt-only reads have no packet cache to fill. Check the pinned
+        # snapshot before queuing a write, so repeated reads need no writer.
+        if feedback_only and self.in_read_snapshot and self.conn.execute(
+            """SELECT 1 FROM amos_retrieval_packet_receipts
+               WHERE packet_id = ? AND graph_version = ? AND feedback_json = ?""",
+            (packet_id, graph_version, feedback),
+        ).fetchone():
+            return
         effect = (
             "feedback" if feedback_only else "packet",
             {
                 "packet_id": str(packet_id),
                 "request": None if feedback_only else canonical_json(request),
                 "response": None if feedback_only else canonical_json(response),
-                "feedback": canonical_json(self._packet_feedback_projection(response)),
+                "feedback": feedback,
                 "graph_version": int(graph_version),
             },
         )
