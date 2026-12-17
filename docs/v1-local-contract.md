@@ -784,10 +784,11 @@ Pressure profiles are optional application-owned overrides. Missing values
 inherit the legacy `pressure_*` retention fields and the global deletion cap.
 Before physical purge, cleanup always preserves current memory heads and
 externally leased references. With `protect_hot_references` enabled it also
-preserves candidate atoms named as exact structured values by active/proposed
-payloads or connected to those atoms by live non-supersession graph edges.
-This is exact-ID structural protection; AMOS does not infer references from
-prose or keyword patterns. Supersession edges are excluded because a committed
+protects candidates referenced by active, proposed or current-head atoms.
+A dependency is an exact candidate ID in another atom's payload or evidence
+values, or a live non-supersession edge in either direction. Object keys,
+partial matches in prose and payload self-references do not count.
+Supersession edges are excluded because a committed
 canonical successor and its journal receipt are the deletion authority for the
 older projection.
 

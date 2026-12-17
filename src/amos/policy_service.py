@@ -3,6 +3,7 @@
 import json
 import math
 import threading
+from contextlib import nullcontext
 from typing import Any, Mapping, Sequence
 
 from ._service_support import (
@@ -2205,74 +2206,14 @@ class PolicyService:
         profile = profiles.get(str(pressure_mode))
         return dict(profile) if isinstance(profile, Mapping) else {}
 
-    def _storage_retention_protection(
+    def _storage_housekeeping(
         self,
-        conn: Any,
         cleanup: Mapping[str, Any],
-        candidate_refs: Sequence[str],
-    ) -> dict[str, Any]:
-        protection = self.store.retention_protected_atom_refs_from_connection(
-            conn, candidate_refs
-        )
-        by_reason = {
-            str(reason): set(refs)
-            for reason, refs in dict(protection.get("by_reason") or {}).items()
-        }
-        included_reasons = {"current_head", "reference_lease"}
-        if cleanup.get("protect_hot_references", True):
-            included_reasons.update({"hot_payload", "hot_edge"})
-        protected_refs = set().union(
-            *(by_reason.get(reason, set()) for reason in included_reasons)
-        )
-        return {
-            "refs": protected_refs,
-            "by_reason": by_reason,
-            "hot_reference_protection_enabled": bool(
-                cleanup.get("protect_hot_references", True)
-            ),
-        }
-
-
-    def _run_storage_cleanup(
-        self,
         *,
-        cleanup: Mapping[str, Any],
-        due: Mapping[str, Any],
-        scope: Mapping[str, Any],
-        actor: str,
-        state: Mapping[str, Any],
-        force: bool = False,
-    ) -> dict[str, Any]:
-        now = utc_now()
-        pressure_triggered = bool(due.get("pressure_triggered"))
-        pressure_mode = str(due.get("pressure_mode") or "green")
-        pressure_profile = self._storage_pressure_profile(
-            cleanup,
-            pressure_mode=pressure_mode,
-            pressure_triggered=pressure_triggered,
-        )
-        protected_types = {str(item) for item in cleanup.get("protected_types", [])}
-        max_deletions = max(
-            0,
-            int(
-                pressure_profile.get(
-                    "max_deletions_per_tick",
-                    cleanup.get("max_deletions_per_tick", 256),
-                )
-                or 0
-            ),
-        )
-        configured_max_deletions = max_deletions
-        atom_scan_due = bool(due.get("atom_scan_due", True))
-        if not atom_scan_due:
-            max_deletions = 0
-        write_batch_size = max(1, int(cleanup.get("write_batch_size", 32) or 32))
-        projected_atoms: list[dict[str, Any]] = []
-        projected_edges: list[dict[str, Any]] = []
-        tombstones: list[dict[str, Any]] = []
-        actions: list[dict[str, Any]] = []
-        deleted_refs: list[str] = []
-        events: list[dict[str, Any]] = []
+        pressure_triggered: bool,
+        independent_cleanup: bool,
+        write_batch_size: int,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         index_lifecycle_states: list[str] = []
         if cleanup.get("remove_archived_from_hot_index", True):
             index_lifecycle_states.append("archived")
@@ -2286,61 +2227,6 @@ class PolicyService:
             if pressure_triggered
             else "compact_idempotency_after_seconds"
         )
-
-        # Plan from a coherent read, then revalidate each candidate immediately
-        # before mutation. The plan never holds SQLite's single-writer slot.
-        candidates: list[dict[str, Any]] = []
-        eligible_candidate_count = 0
-        protected_candidate_refs: set[str] = set()
-        protected_refs_by_reason: dict[str, set[str]] = {
-            "current_head": set(),
-            "reference_lease": set(),
-            "hot_payload": set(),
-            "hot_edge": set(),
-        }
-        if max_deletions:
-            with self.store.read_snapshot():
-                atoms = sorted(
-                    (self.store.workset.cleanup_candidates() if self.store.workset
-                     else self.store.list_atoms_filtered(include_deleted=True)),
-                    key=lambda atom: (
-                        str(
-                            atom.get("last_accessed")
-                            or atom.get("updated_at")
-                            or atom.get("observed_at")
-                            or ""
-                        ),
-                        str(atom.get("id") or ""),
-                    ),
-                )
-                eligible_candidates: list[dict[str, Any]] = []
-                for atom in atoms:
-                    if not maintenance_scope_visible(atom["scope"], scope):
-                        continue
-                    if atom["type"] in protected_types and not atom.get("deleted"):
-                        continue
-                    if self._storage_deletion_reason(
-                        atom,
-                        cleanup,
-                        pressure_mode=pressure_mode,
-                        pressure_triggered=pressure_triggered,
-                    ) is not None:
-                        eligible_candidates.append(atom)
-                protection = self._storage_retention_protection(
-                    self.store.conn,
-                    cleanup,
-                    [str(atom["id"]) for atom in eligible_candidates],
-                )
-                protected_candidate_refs.update(protection["refs"])
-                for reason, refs in protection["by_reason"].items():
-                    protected_refs_by_reason.setdefault(reason, set()).update(refs)
-                unprotected_candidates = [
-                    atom
-                    for atom in eligible_candidates
-                    if str(atom["id"]) not in protected_candidate_refs
-                ]
-                eligible_candidate_count = len(unprotected_candidates)
-                candidates = unprotected_candidates[:max_deletions]
 
         # Derived-index pruning is bounded by atom and yields between batches.
         # Keep it separate from canonical deletion batches so clients can enter
@@ -2386,10 +2272,6 @@ class PolicyService:
             index_prune.get("atom_count")
         )
 
-        independent_cleanup = (
-            self.online_publication and not force and not pressure_triggered
-            and cleanup.get("trigger") != "idle"
-        )
         if compact_after is None or independent_cleanup:
             idempotency = {
                 "status": "skipped",
@@ -2428,185 +2310,251 @@ class PolicyService:
                 if not compacted_rows:
                     break
                 self.store.cooperative_maintenance_yield()
+        return index_prune, idempotency
 
-        for batch_number, batch in enumerate(
-            (
-                candidates[offset : offset + write_batch_size]
-                for offset in range(0, len(candidates), write_batch_size)
-            ),
-            start=1,
-        ):
-            batch_actions: list[dict[str, Any]] = []
-            batch_atoms: list[dict[str, Any]] = []
-            batch_edges: list[dict[str, Any]] = []
-            batch_tombstones: list[dict[str, Any]] = []
-            batch_refs: list[str] = []
-            with self.store.transaction() as conn:
-                batch_protection = self._storage_retention_protection(
-                    conn,
-                    cleanup,
-                    [str(atom["id"]) for atom in batch],
+    def _mark_storage_deleted(
+        self, conn: Any, atom: Mapping[str, Any], *, reason: str, actor: str, now: str
+    ) -> None:
+        updated = dict(atom)
+        updated["lifecycle_state"] = "deleted"
+        updated["health_status"] = "deleted"
+        updated["deleted"] = 1
+        updated["version"] = int(atom["version"]) + 1
+        updated["updated_at"] = now
+        updated["revision_history"] = list(updated["revision_history"])
+        updated["revision_history"].append(
+            {
+                "version": atom["version"],
+                "digest": digest(self._atom_projection(atom)),
+                "changed_at": now,
+                "actor": actor,
+                "reason": reason,
+            }
+        )
+        # Deleted atoms leave the hot index; rebuilding their
+        # semantic vector while holding the writer is pure waste.
+        updated["index_refs"] = {}
+        updated = normalize_atom(updated, require_id=True)
+        updated["deleted"] = 1
+        self.store.replace_atom(conn, updated)
+
+    def _run_storage_cleanup(
+        self,
+        *,
+        cleanup: Mapping[str, Any],
+        due: Mapping[str, Any],
+        scope: Mapping[str, Any],
+        actor: str,
+        state: Mapping[str, Any],
+        force: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        pressure_triggered = bool(due.get("pressure_triggered"))
+        pressure_mode = str(due.get("pressure_mode") or "green")
+        pressure_profile = self._storage_pressure_profile(
+            cleanup,
+            pressure_mode=pressure_mode,
+            pressure_triggered=pressure_triggered,
+        )
+        protected_types = {str(item) for item in cleanup.get("protected_types", [])}
+        max_deletions = max(
+            0,
+            int(
+                pressure_profile.get(
+                    "max_deletions_per_tick",
+                    cleanup.get("max_deletions_per_tick", 256),
                 )
-                protected_candidate_refs.update(batch_protection["refs"])
-                for reason, refs in batch_protection["by_reason"].items():
-                    protected_refs_by_reason.setdefault(reason, set()).update(refs)
-                for planned_atom in batch:
-                    atom = self.store.get_atom(str(planned_atom["id"]))
-                    if (
-                        atom is None
-                        or int(atom.get("version", 0))
-                        != int(planned_atom.get("version", 0))
-                        or str(atom.get("id") or "")
-                        in batch_protection["refs"]
-                        or not maintenance_scope_visible(atom["scope"], scope)
-                        or (
-                            atom["type"] in protected_types
-                            and not atom.get("deleted")
-                        )
-                    ):
+                or 0
+            ),
+        )
+        configured_max_deletions = max_deletions
+        atom_scan_due = bool(due.get("atom_scan_due", True))
+        if not atom_scan_due:
+            max_deletions = 0
+        write_batch_size = max(1, int(cleanup.get("write_batch_size", 32) or 32))
+        deleted_refs: list[str] = []
+        events: list[dict[str, Any]] = []
+
+        # Candidate age and scope are hints. The deletion transaction checks
+        # both again against the current version of each atom.
+        eligible_candidates: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
+        eligible_candidate_count = 0
+        protected_candidate_refs: set[str] = set()
+        protected_refs_by_reason: dict[str, set[str]] = {
+            "current_head": set(),
+            "reference_lease": set(),
+            "hot_payload": set(),
+            "hot_edge": set(),
+        }
+        if max_deletions:
+            with self.store.read_snapshot():
+                atoms = sorted(
+                    (self.store.workset.cleanup_candidates() if self.store.workset
+                     else self.store.list_atoms_filtered(include_deleted=True)),
+                    key=lambda atom: (
+                        str(
+                            atom.get("last_accessed")
+                            or atom.get("updated_at")
+                            or atom.get("observed_at")
+                            or ""
+                        ),
+                        str(atom.get("id") or ""),
+                    ),
+                )
+                for atom in atoms:
+                    if not maintenance_scope_visible(atom["scope"], scope):
                         continue
-                    reason = self._storage_deletion_reason(
+                    if atom["type"] in protected_types and not atom.get("deleted"):
+                        continue
+                    if self._storage_deletion_reason(
                         atom,
                         cleanup,
                         pressure_mode=pressure_mode,
                         pressure_triggered=pressure_triggered,
+                    ) is not None:
+                        eligible_candidates.append(atom)
+
+        independent_cleanup = (
+            self.online_publication and not force and not pressure_triggered
+            and cleanup.get("trigger") != "idle"
+        )
+        protect_hot = bool(cleanup.get("protect_hot_references", True))
+        scan_deferred = False
+        # Arm the change tracker before pinning the dependency snapshot.
+        watch = self.store.track_retention_changes() if eligible_candidates else nullcontext()
+        with watch as scan_token:
+            if eligible_candidates:
+                with self.store.read_snapshot() as conn:
+                    protection = self.store.retention_protected_atom_refs_from_connection(
+                        conn, [atom["id"] for atom in eligible_candidates],
+                        protect_hot_references=protect_hot,
                     )
-                    if reason is None:
-                        continue
-                    if atom.get("deleted"):
-                        if self.store.get_tombstone(str(atom["id"])) is None:
-                            batch_tombstones.append(
-                                self.store.insert_tombstone(
-                                    conn,
-                                    target_ref=str(atom["id"]),
-                                    content_digest=self._memory_identity_digest(atom),
-                                    recreation_policy="block_recreate",
-                                    reason=reason,
-                                )
+                protected_candidate_refs = protection["refs"]
+                protected_refs_by_reason = protection["by_reason"]
+                candidates = [
+                    atom for atom in eligible_candidates
+                    if atom["id"] not in protected_candidate_refs
+                ]
+                eligible_candidate_count = len(candidates)
+                candidates = candidates[:max_deletions]
+
+            index_prune, idempotency = self._storage_housekeeping(
+                cleanup,
+                pressure_triggered=pressure_triggered,
+                independent_cleanup=independent_cleanup,
+                write_batch_size=write_batch_size,
+            )
+
+            for batch_number, offset in enumerate(range(0, len(candidates), write_batch_size), 1):
+                batch = candidates[offset : offset + write_batch_size]
+                batch_actions: list[dict[str, Any]] = []
+                batch_atoms: list[dict[str, Any]] = []
+                batch_edges: list[dict[str, Any]] = []
+                batch_tombstones: list[dict[str, Any]] = []
+                batch_refs: list[str] = []
+                with self.store.retention_batch(
+                    scan_token, [atom["id"] for atom in batch],
+                    protect_hot_references=protect_hot,
+                ) as (conn, batch_protection):
+                    if batch_protection is None:
+                        scan_deferred = True
+                        break
+                    protected_candidate_refs.update(batch_protection["refs"])
+                    for reason, refs in batch_protection["by_reason"].items():
+                        protected_refs_by_reason[reason].update(refs)
+                    for planned_atom in batch:
+                        ref = planned_atom["id"]
+                        if ref in batch_protection["refs"]:
+                            continue
+                        atom = self.store.get_atom(ref)
+                        if (
+                            atom is None
+                            or int(atom.get("version", 0))
+                            != int(planned_atom.get("version", 0))
+                            or not maintenance_scope_visible(atom["scope"], scope)
+                            or (
+                                atom["type"] in protected_types
+                                and not atom.get("deleted")
                             )
-                        deleted_edges = self.store.mark_edges_deleted_for_ref(
-                            conn, str(atom["id"])
+                        ):
+                            continue
+                        reason = self._storage_deletion_reason(
+                            atom,
+                            cleanup,
+                            pressure_mode=pressure_mode,
+                            pressure_triggered=pressure_triggered,
                         )
+                        if reason is None:
+                            continue
+                        deleted = bool(atom.get("deleted"))
+                        if not deleted or self.store.get_tombstone(ref) is None:
+                            batch_tombstones.append(self.store.insert_tombstone(
+                                conn,
+                                target_ref=ref,
+                                content_digest=self._memory_identity_digest(atom),
+                                recreation_policy="block_recreate",
+                                reason=reason,
+                            ))
+                        # Only removal projections enter the deletion receipt.
                         batch_edges.extend(
-                            {
-                                "edge_id": edge["edge_id"],
-                                "deleted": 1,
-                            }
-                            for edge in deleted_edges
+                            {"edge_id": edge["edge_id"], "deleted": 1}
+                            for edge in self.store.mark_edges_deleted_for_ref(conn, ref)
                         )
-                        action = {
-                            "atom_ref": atom["id"],
-                            "action": "purge_deleted_projection",
+                        if not deleted:
+                            self._mark_storage_deleted(
+                                conn, atom, reason=reason, actor=actor, now=now
+                            )
+                            batch_atoms.append({"id": ref, "deleted": 1})
+                        batch_refs.append(ref)
+                        batch_actions.append({
+                            "atom_ref": ref,
+                            "action": "purge_deleted_projection" if deleted else "delete",
                             "reason": reason,
                             "lifecycle_state_before": atom["lifecycle_state"],
                             "health_status_before": atom["health_status"],
-                        }
-                        batch_refs.append(atom["id"])
-                        batch_actions.append(action)
-                        continue
-                    updated = dict(atom)
-                    updated["lifecycle_state"] = "deleted"
-                    updated["health_status"] = "deleted"
-                    updated["deleted"] = 1
-                    updated["version"] = int(atom["version"]) + 1
-                    updated["updated_at"] = now
-                    updated["revision_history"] = list(updated["revision_history"])
-                    updated["revision_history"].append(
-                        {
-                            "version": atom["version"],
-                            "digest": digest(self._atom_projection(atom)),
-                            "changed_at": now,
-                            "actor": actor,
-                            "reason": reason,
-                        }
-                    )
-                    # Deleted atoms leave the hot index; rebuilding their
-                    # semantic vector while holding the writer is pure waste.
-                    updated["index_refs"] = {}
-                    updated = normalize_atom(updated, require_id=True)
-                    updated["deleted"] = 1
-                    tombstone = self.store.insert_tombstone(
-                        conn,
-                        target_ref=atom["id"],
-                        content_digest=self._memory_identity_digest(atom),
-                        recreation_policy="block_recreate",
-                        reason=reason,
-                    )
-                    deleted_edges = self.store.mark_edges_deleted_for_ref(
-                        conn, atom["id"]
-                    )
-                    self.store.replace_atom(conn, updated)
-                    action = {
-                        "atom_ref": atom["id"],
-                        "action": "delete",
-                        "reason": reason,
-                        "lifecycle_state_before": atom["lifecycle_state"],
-                        "health_status_before": atom["health_status"],
-                    }
-                    # The tombstone and action hold the durable deletion
-                    # receipt. Journal only minimal removal projections, not
-                    # the payload being physically discarded.
-                    batch_atoms.append({"id": atom["id"], "deleted": 1})
-                    batch_edges.extend(
-                        {
-                            "edge_id": edge["edge_id"],
-                            "deleted": 1,
-                        }
-                        for edge in deleted_edges
-                    )
-                    batch_tombstones.append(tombstone)
-                    batch_refs.append(atom["id"])
-                    batch_actions.append(action)
-                if batch_actions:
-                    report_housekeeping = not events
-                    batch_event = self.store.append_event(
-                        conn,
-                        event_type="storage_cleanup_run",
-                        actor=actor,
-                        payload={
-                            "operation": "run_storage_cleanup",
-                            "policy": dict(cleanup),
-                            "due": dict(due),
-                            "batch": {
-                                "number": batch_number,
-                                "size": len(batch_actions),
-                                "write_batch_size": write_batch_size,
-                            },
-                            "actions": batch_actions,
-                            "index_prune": index_prune
-                            if report_housekeeping
-                            else {"status": "reported_in_first_batch"},
-                            "idempotency": idempotency
-                            if report_housekeeping
-                            else {"status": "reported_in_first_batch"},
-                            "projected_atoms": batch_atoms,
-                            "projected_edges": batch_edges,
-                            "tombstones": batch_tombstones,
-                        },
-                        target_refs=batch_refs,
-                    )
-                    reasons_by_ref = {
-                        str(action["atom_ref"]): str(action["reason"])
-                        for action in batch_actions
-                    }
-                    for atom_ref in batch_refs:
-                        self.store.retire_and_purge_edges_for_ref(
+                        })
+                    if batch_actions:
+                        report_housekeeping = not events
+                        batch_event = self.store.append_event(
                             conn,
-                            atom_ref,
-                            reason=reasons_by_ref[atom_ref],
+                            event_type="storage_cleanup_run",
+                            actor=actor,
+                            payload={
+                                "operation": "run_storage_cleanup",
+                                "policy": dict(cleanup),
+                                "due": dict(due),
+                                "batch": {
+                                    "number": batch_number,
+                                    "size": len(batch_actions),
+                                    "write_batch_size": write_batch_size,
+                                },
+                                "actions": batch_actions,
+                                "index_prune": index_prune
+                                if report_housekeeping
+                                else {"status": "reported_in_first_batch"},
+                                "idempotency": idempotency
+                                if report_housekeeping
+                                else {"status": "reported_in_first_batch"},
+                                "projected_atoms": batch_atoms,
+                                "projected_edges": batch_edges,
+                                "tombstones": batch_tombstones,
+                            },
+                            target_refs=batch_refs,
                         )
-                        self.store.purge_atom_projection(conn, atom_ref)
-                    # Storage cleanup physically deletes canonical payloads,
-                    # so retain the strong deletion contract and purge packet
-                    # copies before committing each bounded delete batch.
-                    self.store.clear_packet_cache(conn)
-                    events.append(batch_event)
-            actions.extend(batch_actions)
-            projected_atoms.extend(batch_atoms)
-            projected_edges.extend(batch_edges)
-            tombstones.extend(batch_tombstones)
-            deleted_refs.extend(batch_refs)
-            self.store.cooperative_maintenance_yield()
+                        for action in batch_actions:
+                            atom_ref = action["atom_ref"]
+                            self.store.retire_and_purge_edges_for_ref(
+                                conn, atom_ref, reason=action["reason"]
+                            )
+                            self.store.purge_atom_projection(conn, atom_ref)
+                        # Storage cleanup physically deletes canonical payloads,
+                        # so retain the strong deletion contract and purge packet
+                        # copies before committing each bounded delete batch.
+                        self.store.clear_packet_cache(conn)
+                        events.append(batch_event)
+                deleted_refs.extend(batch_refs)
+                self.store.cooperative_maintenance_yield()
 
         housekeeping_changed = bool(
             index_prune.get("rows") or idempotency.get("rows")
@@ -2730,7 +2678,7 @@ class PolicyService:
             except Exception as exc:
                 checkpoint_after_vacuum = {"status": "error", "error": str(exc)}
         remaining_eligible_candidate_count = max(
-            0, eligible_candidate_count - len(actions)
+            0, eligible_candidate_count - len(deleted_refs)
         )
         catchup_pending = bool(
             atom_scan_due
@@ -2780,9 +2728,10 @@ class PolicyService:
                 "remaining_eligible_candidate_count": (
                     remaining_eligible_candidate_count
                 ),
-                "deleted_atom_count": len(actions),
-                "noop": atom_scan_due and not actions,
+                "deleted_atom_count": len(deleted_refs),
+                "noop": atom_scan_due and not deleted_refs,
                 "deferred_by_backoff": not atom_scan_due,
+                **({"deferred_by_reference_changes": True} if scan_deferred else {}),
                 "elapsed_seconds": due.get("atom_scan_elapsed_seconds"),
                 "min_interval_seconds": due.get(
                     "atom_scan_min_interval_seconds"
@@ -2790,9 +2739,7 @@ class PolicyService:
                 "prior_noop_streak": due.get("atom_scan_noop_streak", 0),
             },
             "reference_protection": {
-                "hot_reference_protection_enabled": bool(
-                    cleanup.get("protect_hot_references", True)
-                ),
+                "hot_reference_protection_enabled": protect_hot,
                 "protected_candidate_count": len(protected_candidate_refs),
                 "by_reason": {
                     reason: len(refs)
@@ -2800,8 +2747,8 @@ class PolicyService:
                 },
             },
             "index_prune": index_prune,
-            "deleted_atom_count": len(actions),
-            "physically_purged_atom_count": len(actions),
+            "deleted_atom_count": len(deleted_refs),
+            "physically_purged_atom_count": len(deleted_refs),
             "deleted_atom_refs": deleted_refs,
             "write_batch_size": write_batch_size,
             "write_batch_count": len(events),

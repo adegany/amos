@@ -42,6 +42,15 @@ class TokenDocuments:
         return self.count
 
 
+# Bound both revalidation work and scratch storage if a planner dies mid-scan.
+_RETENTION_CHANGE_LIMIT = 256
+_HOT_OWNER = """atom.deleted = 0 AND (
+    atom.lifecycle_state IN ('active','proposed') OR EXISTS (
+        SELECT 1 FROM amos_memory_heads WHERE head_ref = atom.id
+    )
+)"""
+
+
 JSON_COLUMNS = {
     "access_policy",
     "authorization_context",
@@ -876,6 +885,10 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_memory_heads_ref
                 ON amos_memory_heads(head_ref);
 
+            CREATE TABLE IF NOT EXISTS amos_retention_changes (
+                seq INTEGER PRIMARY KEY, ref TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS amos_memory_head_history (
                 scope_digest TEXT NOT NULL,
                 scope TEXT NOT NULL,
@@ -954,6 +967,7 @@ class SQLiteStore:
             """
         )
         with self.transaction() as conn:
+            self._install_retention_triggers(conn)
             self._migrate_edge_derivation(conn)
             self._migrate_retired_edge_storage(conn)
             self._migrate_journal_segment_storage(conn)
@@ -1012,6 +1026,27 @@ class SQLiteStore:
                         frequencies,
                     )
                     self.clear_packet_cache(conn)
+
+    @staticmethod
+    def _install_retention_triggers(conn: sqlite3.Connection) -> None:
+        # Only changes that can introduce a hot owner or a new reference matter.
+        # Head promotion can make an archived owner's existing payload live.
+        for table, columns, ref in (
+            ("atoms", "id,payload,evidence_refs,lifecycle_state,deleted", "id"),
+            ("memory_heads", "head_ref", "head_ref"),
+        ):
+            live = "NEW.deleted=0 AND" if table == "atoms" else ""
+            for name, operation in (("insert", "INSERT"), ("update", f"UPDATE OF {columns}")):
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS amos_retention_{table}_{name}
+                    AFTER {operation} ON amos_{table}
+                    WHEN {live} EXISTS (SELECT 1 FROM amos_retention_changes WHERE seq=0)
+                    BEGIN
+                        INSERT INTO amos_retention_changes(ref) VALUES(NEW.{ref});
+                        DELETE FROM amos_retention_changes
+                        WHERE seq=0 AND last_insert_rowid() > {_RETENTION_CHANGE_LIMIT};
+                    END
+                """)
 
     def _install_scope_anchors(self, conn):
         fields = ",".join(f"'{name}'" for name in SCOPE_ALIASES)
@@ -1458,18 +1493,6 @@ class SQLiteStore:
             "updated_at": now,
         }
 
-    def reference_lease_refs_from_connection(
-        self,
-        conn: sqlite3.Connection,
-    ) -> set[str]:
-        return {
-            str(row["target_ref"])
-            for row in conn.execute(
-                "SELECT DISTINCT target_ref FROM amos_reference_leases"
-            ).fetchall()
-            if str(row["target_ref"] or "")
-        }
-
     def is_reference_leased(
         self,
         conn: sqlite3.Connection,
@@ -1481,24 +1504,105 @@ class SQLiteStore:
             (str(target_ref),),
         ).fetchone() is not None
 
+    @contextmanager
+    def track_retention_changes(self) -> Iterator[str]:
+        """Record possible new payload owners across connections during one scan.
+
+        Row zero identifies the scan. Overflow removes it, and another planner
+        replaces it. In either case the old plan must stop deleting.
+        """
+        token = uuid.uuid4().hex
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM amos_retention_changes")
+            conn.execute("INSERT INTO amos_retention_changes VALUES(0, ?)", (token,))
+        try:
+            yield token
+        finally:
+            with self.transaction() as conn:
+                # Never release a newer scan started by another process.
+                conn.execute(
+                    """DELETE FROM amos_retention_changes WHERE NOT EXISTS (
+                           SELECT 1 FROM amos_retention_changes WHERE seq=0 AND ref<>?
+                       )""",
+                    (token,),
+                )
+
+    @staticmethod
+    def _retention_sequence(conn: sqlite3.Connection, token: str) -> int | None:
+        row = conn.execute(
+            """SELECT (SELECT max(seq) FROM amos_retention_changes)
+               FROM amos_retention_changes WHERE seq=0 AND ref=?""",
+            (token,),
+        ).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _retention_payload_refs(
+        conn: sqlite3.Connection, candidates: set[str], *, changed_only: bool
+    ) -> set[str]:
+        """Read payloads only on a pinned snapshot, never in the deletion writer."""
+        # Keep the short change list on the outside of the join. Otherwise
+        # SQLite can choose to walk every undeleted atom for each batch.
+        owners = "amos_atoms AS atom"
+        if changed_only:
+            owners = """(SELECT DISTINCT ref FROM amos_retention_changes WHERE seq>0) AS changed
+                        CROSS JOIN amos_atoms AS atom ON atom.id=changed.ref"""
+        rows = conn.execute(f"""
+            SELECT atom.id, atom.payload, atom.evidence_refs FROM {owners}
+            WHERE {_HOT_OWNER}
+        """)
+        protected = set()
+        for owner, payload, evidence in rows:
+            # Only complete string values count, excluding self references.
+            stack = [json.loads(payload), json.loads(evidence)]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, str):
+                    if item != owner and item in candidates:
+                        protected.add(item)
+                elif isinstance(item, dict):
+                    stack.extend(item.values())
+                elif isinstance(item, list):
+                    stack.extend(item)
+        return protected
+
+    @contextmanager
+    def retention_batch(
+        self, token: str, candidate_refs: Sequence[str], *, protect_hot_references: bool
+    ) -> Iterator[tuple[sqlite3.Connection, dict[str, Any] | None]]:
+        """Admit a batch only while its payload proof is current.
+
+        For unprotected candidates, only new or changed owners could have
+        added a dependency. Recheck those owners, then validate the scan
+        identity and sequence under BEGIN IMMEDIATE.
+        """
+        with self.read_snapshot() as conn:
+            seq = self._retention_sequence(conn, token)
+            payload_refs = set()
+            if seq:
+                payload_refs = self._retention_payload_refs(
+                    conn, set(candidate_refs), changed_only=True
+                )
+
+        with self.transaction() as conn:
+            if seq is None or self._retention_sequence(conn, token) != seq:
+                yield conn, None
+                return
+            yield conn, self.retention_protected_atom_refs_from_connection(
+                conn, candidate_refs, protect_hot_references=protect_hot_references,
+                payload_refs=payload_refs,
+            )
+
     def retention_protected_atom_refs_from_connection(
         self,
         conn: sqlite3.Connection,
         candidate_refs: Sequence[str],
+        *,
+        protect_hot_references: bool = True,
+        payload_refs: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Resolve exact hot-state dependencies that cleanup must preserve.
-
-        Retention protection is structural rather than name- or pattern-based:
-        a payload value protects an atom only when the complete JSON string is
-        an exact candidate atom ID. Live graph relations provide the second
-        typed dependency source. Lifecycle supersession is intentionally not
-        a retention dependency because the canonical successor and durable
-        journal receipt are what make the predecessor safe to compact.
-        """
-
-        candidates = {
-            str(ref).strip() for ref in candidate_refs if str(ref).strip()
-        }
+        """Check current heads, leases and live non-supersession edges for these IDs."""
+        candidates = set(candidate_refs)
         by_reason: dict[str, set[str]] = {
             "current_head": set(),
             "reference_lease": set(),
@@ -1507,83 +1611,39 @@ class SQLiteStore:
         }
         if not candidates:
             return {"refs": set(), "by_reason": by_reason}
+        if payload_refs is None:
+            payload_refs = self._retention_payload_refs(conn, candidates, changed_only=False)
+        by_reason["hot_payload"] = payload_refs
 
-        head_refs = {
-            str(row["head_ref"])
-            for row in conn.execute(
-                "SELECT DISTINCT head_ref FROM amos_memory_heads"
-            ).fetchall()
-            if str(row["head_ref"] or "")
-        }
-        by_reason["current_head"].update(candidates.intersection(head_refs))
-        leased_refs = self.reference_lease_refs_from_connection(conn)
-        by_reason["reference_lease"].update(
-            candidates.intersection(leased_refs)
-        )
+        ordered = sorted(candidates)
+        for offset in range(0, len(ordered), 400):
+            batch = ordered[offset : offset + 400]
+            slots = ",".join("?" for _ in batch)
+            for reason, table, column in (
+                ("current_head", "amos_memory_heads", "head_ref"),
+                ("reference_lease", "amos_reference_leases", "target_ref"),
+            ):
+                rows = conn.execute(
+                    f"SELECT DISTINCT {column} FROM {table} WHERE {column} IN ({slots})",
+                    batch,
+                )
+                by_reason[reason].update(row[0] for row in rows)
 
-        owner_rows = conn.execute(
-            """SELECT atom.id,atom.payload,atom.evidence_refs
-               FROM amos_atoms AS atom
-               WHERE atom.deleted = 0
-                 AND (
-                   atom.lifecycle_state IN ('active','proposed')
-                   OR EXISTS (
-                     SELECT 1 FROM amos_memory_heads AS head
-                     WHERE head.head_ref = atom.id
-                   )
-                 )"""
-        ).fetchall()
-        owner_refs = {str(row["id"]) for row in owner_rows}
+            # Probe each endpoint index before looking up the opposite owner.
+            for target, other in (("source_ref", "target_ref"), ("target_ref", "source_ref")):
+                rows = conn.execute(f"""
+                    SELECT DISTINCT edge.{target} FROM amos_edges AS edge
+                    CROSS JOIN amos_atoms AS atom ON atom.id = edge.{other}
+                    WHERE edge.{target} IN ({slots}) AND edge.deleted = 0
+                      AND edge.lifecycle_state = 'active'
+                      AND edge.relation <> 'rel:supersedes' AND {_HOT_OWNER}
+                """, batch)
+                by_reason["hot_edge"].update(row[0] for row in rows)
 
-        def collect_exact_refs(owner_ref: str, value: Any) -> None:
-            stack = [value]
-            while stack:
-                item = stack.pop()
-                if isinstance(item, str):
-                    if item != owner_ref and item in candidates:
-                        by_reason["hot_payload"].add(item)
-                elif isinstance(item, Mapping):
-                    stack.extend(item.values())
-                elif isinstance(item, Sequence) and not isinstance(
-                    item, (str, bytes, bytearray)
-                ):
-                    stack.extend(item)
-
-        for row in owner_rows:
-            owner_ref = str(row["id"])
-            collect_exact_refs(owner_ref, self._json(row["payload"]))
-            collect_exact_refs(owner_ref, self._json(row["evidence_refs"]))
-
-        # Keep SQL parameter counts bounded even when an embedding configures a
-        # large cleanup limit.
-        ordered_candidates = sorted(candidates)
-        for offset in range(0, len(ordered_candidates), 400):
-            batch = ordered_candidates[offset : offset + 400]
-            placeholders = ",".join("?" for _ in batch)
-            edge_rows = conn.execute(
-                f"""
-                SELECT source_ref,target_ref,relation
-                FROM amos_edges
-                WHERE deleted = 0
-                  AND lifecycle_state = 'active'
-                  AND relation <> 'rel:supersedes'
-                  AND (
-                    source_ref IN ({placeholders})
-                    OR target_ref IN ({placeholders})
-                  )
-                """,
-                (*batch, *batch),
-            ).fetchall()
-            for row in edge_rows:
-                source_ref = str(row["source_ref"])
-                target_ref = str(row["target_ref"])
-                if source_ref in candidates and target_ref in owner_refs:
-                    by_reason["hot_edge"].add(source_ref)
-                if target_ref in candidates and source_ref in owner_refs:
-                    by_reason["hot_edge"].add(target_ref)
-
-        protected_refs = set().union(*by_reason.values())
-        return {"refs": protected_refs, "by_reason": by_reason}
+        protected = by_reason["current_head"] | by_reason["reference_lease"]
+        if protect_hot_references:
+            protected.update(by_reason["hot_payload"], by_reason["hot_edge"])
+        return {"refs": protected, "by_reason": by_reason}
 
     def append_event(
         self,

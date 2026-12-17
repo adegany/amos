@@ -64,7 +64,10 @@ check whether the sampled integrity counts are exact.
 When the worker's latest result includes storage cleanup, inspect
 `background_policy_worker.last_result.storage_cleanup` for `status`,
 `deleted_atom_count`, `physically_purged_atom_count`, `reference_protection`,
-and `atom_scan`.
+and `atom_scan`. When `atom_scan.deferred_by_reference_changes` is true,
+cleanup could not confirm that its dependency check was still current.
+The next pass rechecks the remaining candidates. Repeated deferrals with
+a rising `remaining_eligible_candidate_count` indicate a cleanup backlog.
 
 ### Request budgets and exact reads
 

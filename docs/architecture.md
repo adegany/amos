@@ -128,6 +128,27 @@ reduce stored retry responses. These workers still share SQLite's single writer
 with foreground requests. They can reduce the time maintenance waits for a
 policy pass. A long transaction can still delay unrelated requests.
 
+### Storage cleanup under concurrent writes
+
+Cleanup first selects expired candidates. When there are candidates, it starts
+tracking changes before pinning the read snapshot used to scan payloads and
+evidence. SQLite triggers record IDs for inserted or updated atoms and new
+head assignments while the scan is active. A new head can expose dependencies
+in a previously archived record. The change log holds no payloads.
+
+Before each deletion batch, a fresh read checks the changed owners. After
+acquiring the writer, cleanup verifies that the scan ID and change sequence
+still match. It looks up current heads, leases and both directions of active
+edges by candidate ID and rechecks each candidate's version, scope and
+retention rules. Tombstones, journal receipts, projection removal and packet
+purging commit together.
+
+The tracker allows 256 changes during a scan. Overflow invalidates the scan
+and stops further tracking, bounding storage even if the planner crashes.
+A concurrent planner can replace the scan. If the scan becomes invalid or a
+change arrives between the read and write transactions, cleanup leaves the
+remaining candidates for a fresh pass. Earlier committed batches stand.
+
 ### Search freshness
 
 Atom mutations update lexical rows transactionally. The
