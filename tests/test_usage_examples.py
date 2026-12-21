@@ -3,7 +3,7 @@ from datetime import time
 
 import pytest
 
-from usage_examples import preference_continuity, successful_action_recall
+from usage_examples import preference_continuity, project_save, successful_action_recall
 from usage_examples.memory_http import Memory
 from usage_examples.trial import run_trial, service
 
@@ -17,9 +17,23 @@ def require_loopback():
         pytest.skip(f"loopback sockets unavailable: {exc}")
 
 
-@pytest.mark.parametrize("example", [preference_continuity, successful_action_recall])
+@pytest.mark.parametrize("example", [preference_continuity, successful_action_recall, project_save])
 def test_example_verifies_behavior_and_source_after_restart(example):
     run_trial(example.first_session, example.next_session)
+
+
+def test_project_save_uses_advertised_payload_guard(tmp_path):
+    with service(tmp_path / "project.sqlite3") as url:
+        project_save.first_session(url)
+        memory = Memory(url, "service:imports", {"project": "harbor"})
+        base = project_save.read_project(memory)
+        save = project_save.prepare_save(memory, "step", "Verify the rows", base)
+        assert save["prior_read"]["target_processor"] == "planner"
+        head, payload, _ = base
+        legacy = project_save.prepare_save(memory, "step", "Verify the rows", (head, payload, False))
+        assert "prior_read" not in legacy
+        assert legacy["head_updates"] == save["head_updates"]
+        assert legacy["head_updates"][0]["expected_head_version"] == 1
 
 
 def test_repeated_message_is_one_private_preference(tmp_path):

@@ -5,7 +5,9 @@ for a single embedded owner. See [architecture](architecture.md) for how data
 moves through the service and [operations](operations.md) for worker settings,
 journal upgrades and recovery.
 
-For a runnable first integration, try remembering a user's time format or reusing a successful import setting. Both examples show the application's output before and after a service restart. [Usage examples](../usage_examples/README.md)
+Try a [runnable integration](../usage_examples/README.md) to remember a
+user's time format, reuse a successful import setting or save a project
+without overwriting someone else's edit.
 
 ## 1. Run AMOS as a service
 
@@ -90,6 +92,15 @@ Split the request on HTTP 413
 `batch_too_large`. Separate batches can see different revisions. Retain explicit
 versions when consistency matters.
 
+For evidence batches, send distinct IDs and match each returned packet by
+`items[].request.evidence_id`. Duplicate input IDs count toward the limit
+and return only one packet per distinct ID. Check `found` before reading
+`record`. Missing or inaccessible records return `record: null`.
+
+Ordinary evidence reads and canonical batches can [reuse a feedback receipt](architecture.md#how-a-read-becomes-context)
+at the same graph version. A repeat still checks access. Use the returned
+packet ID for feedback even when the writer count did not change.
+
 For a display-only read, the two batch endpoints, `/v1/evidence:get` and
 `/v1/memory-heads:get` accept `X-AMOS-Read-Purpose: observation`. They share
 one reserved connection, enforce access checks and skip feedback retention.
@@ -169,6 +180,10 @@ missions, tenants, runs, or agents.
 
 ### Atomic writes and retries
 
+Run `PYTHONPATH=src python3 -m usage_examples.project_save` to try the
+[full save and conflict path](../usage_examples/project_save.py) on a
+temporary server. The following commands use an already running service.
+
 Use `POST /v1/memory-transactions:commit` when evidence, atoms, relationships
 and head changes must succeed together. On a fresh example store, the
 following request creates the first revision of a project. Send it to the
@@ -192,7 +207,10 @@ Repeat the identical request to recover the same commit. Compare
 `event.event_id` on ordinary replies. Supply `receipt_source_type` with
 a keyed transaction to store a receipt and return a compact summary with
 top-level `event_id` and `receipt_id`. The latter identifies the receipt
-evidence. For a new revision, read the exact head and its payload in one call.
+evidence. Reserve `<idempotency_key>:receipt` for this capture. The summary's
+`revision` identifies the transaction event. The receipt evidence has its
+own later event, so the store's graph version can already be higher.
+For a new revision, read the exact head and its payload in one call.
 
 ```sh
 curl -fsS http://127.0.0.1:8765/v1/canonical-records:batch-get \
@@ -202,10 +220,13 @@ curl -fsS http://127.0.0.1:8765/v1/canonical-records:batch-get \
   }'
 ```
 
-Use the returned reference and version as the next expected pair. Assign a
-new successor ID and operation key. On `409 compare_and_swap_conflict`,
-reload and reassess the intended update. Reusing a key with a different
-mutation is an idempotency error.
+Check `heads[0].status` before reading the head. An absent result can also
+mean the current record is hidden. For a found head, use `head_ref` to look
+up `items_by_id[head_ref].payload`. Copy `head_ref` and `head_version` into
+the next expected pair and set the successor goal's `payload.revision` to
+`head_version + 1`. Assign a new successor ID and operation key. On
+`409 compare_and_swap_conflict`, reload and reassess the intended update.
+Reusing a key with a different mutation is an idempotency error.
 
 **Guarded project updates.** For generated clients, check the
 [static schema limits](v1-local-contract.md#11-authoritative-schema-format).
@@ -555,8 +576,9 @@ active frame and compile a new one. Do not silently append a page from a changed
 graph.
 
 Clients can opt into scoped discovery with `task_context.require_scoped_seeds`
-and a trusted project, conversation, or `initiative_id`. For initiatives, bind
-the identifier to the adopted goal series. Exact `scoped_atom_refs` are
+and a trusted `project_id`, `project_thread_id` or `initiative_id`. For
+initiatives, bind the identifier to the adopted goal series. Supply between
+one and 16 IDs when using `scoped_atom_refs`. These references are
 checked for membership, lifecycle and read access. Missing references and
 truncated candidate searches appear in `unknowns`. For the scoped counterevidence experiment, set
 `AMOS_SCOPED_RETRIEVAL_CANARY_PERCENT` on the server to an integer from
@@ -576,8 +598,10 @@ without treating it as an observation.
 `allow_evidence_advance: true` at page load. AMOS requires a source revision
 digest and a complete live chain of at most 64 intervening events, all
 `evidence_captured`. It checks the descriptor and visibility again. Use the
-returned revision for the page. For a missing proof, changed graph or longer
-gap, recompile after `stale_revision`. Never rewrite a descriptor's revision.
+returned revision for the page. The digest occupies part of the frame budget,
+so a bound frame can expose fewer units or pages. For a missing proof, changed
+graph or longer gap, recompile after `stale_revision`. Never rewrite a
+descriptor's revision.
 
 Packet retrieval and demand-paged reasoning are independent caller-selected
 interfaces. Maintaining a cycle-wide working-memory budget and replacing

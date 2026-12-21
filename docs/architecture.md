@@ -37,7 +37,9 @@ project. The graph version counts journal events across the store.
    commit boundary by event ID. `POST /v1/memory-series:versions:get` resolves
    historical versions. Neither operation decides whether the claim was true.
 
-The [client guide](developer-guide.md#atomic-writes-and-retries) covers
+Run the [competing edits example](../usage_examples/project_save.py) to see
+a retry succeed and a stale save fail. The
+[client guide](developer-guide.md#atomic-writes-and-retries) covers
 negotiation and the [failure tests](../tests/test_transaction_capture.py)
 exercise conflicting keys, aborted commits and recovery after process exit.
 
@@ -82,8 +84,17 @@ checks and journal replay.
 ## How a read becomes context
 
 The [store](../src/amos/store.py) pins a WAL snapshot for composite reads.
-Later cache and feedback writes take a separate short transaction. This lets
-a reader finish a coherent response while canonical writes continue.
+It releases the snapshot before writing any pending cache entries or feedback
+receipts in one short transaction. A reader can finish assembling a coherent
+response while canonical writes continue.
+
+Canonical batches and exact evidence reads retain a compact feedback receipt.
+They still resolve records and check visibility on every request. Inside the
+snapshot, AMOS compares the packet ID, graph version and feedback contents
+with the stored receipt. If all three match, that receipt needs no write.
+A batch with even one new receipt still joins the writer queue once. This
+[optimization](../tests/test_observation_reads.py) preserves delayed feedback.
+It is independent of packet-cache hits and display-only observation mode.
 
 - **Exact reads** resolve supplied IDs or typed heads. A missing or hidden
   reference never authorizes substituting a similar record. Use observation

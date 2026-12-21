@@ -1,12 +1,11 @@
-#!/usr/bin/env python3
 """Current local AMOS v1 benchmark.
 
 This benchmark intentionally uses only the Python standard library and the
 in-process AMOS service API. It measures the v1-local SQLite baseline rather
 than HTTP or network overhead. The workload covers canonical writes, exact and
-associative retrieval, coherent reasoning frames, demand-loaded pages, governed
+associative retrieval, repeated batch reads, reasoning frames, pages, governed
 semantic/graph maintenance, deliberative candidate recall, root-provenance
-analysis, and final-state replay verification.
+analysis, journal verification and replay.
 """
 
 from __future__ import annotations
@@ -15,13 +14,13 @@ import argparse
 import json
 import os
 import platform
+import sqlite3
 import statistics
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
-
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -164,10 +163,53 @@ def _commit_atom(amos: Amos, index: int) -> None:
     amos.commit_atom(atom, actor="benchmark")
 
 
+def _batch_reads(amos: Amos, atoms: int, repeats: int) -> dict[str, Any]:
+    """Count writer admissions for one new receipt and identical ordinary reads."""
+    ids = [_atom_id(index) for index in range(min(atoms, 16))]
+
+    def admissions():
+        lanes = amos.store.writer_status()["lane_timing"]
+        return lanes.get("read_effect", {}).get("count", 0)
+
+    def read():
+        return amos.get_canonical_records(
+            atom_ids=ids,
+            scope={"tenant": "bench", "asset": "UPRO"},
+            requester="benchmark",
+            payload_only=True,
+            include_superseded=True,
+        )
+
+    before = admissions()
+    first = read()
+    after_first = admissions()
+    receipt = amos.store.get_packet_feedback_receipt(first["packet_id"])
+    if set(first["items_by_id"]) != set(ids) or receipt is None:
+        raise ValueError("Incomplete canonical batch or missing feedback receipt")
+    latencies = []
+    for _ in range(repeats):
+        started = time.perf_counter()
+        repeated = read()
+        latencies.append(_duration_ms(started))
+        if repeated != first:
+            raise ValueError("Canonical batch changed without an intervening write")
+    latency = _latency_summary(latencies)
+    return {
+        "batch_atom_count": len(ids),
+        "batch_first_writer_admissions": after_first - before,
+        "batch_repeat_writer_admissions": admissions() - after_first,
+        "batch_repeat_latency_ms_p50": latency["p50"],
+        "batch_repeat_latency_ms_p95": latency["p95"],
+    }
+
+
 def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
     db_path = Path(args.db).expanduser() if args.db else None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    if db_path is None:
+    if db_path is None and args.keep_db:
+        # TemporaryDirectory also deletes its contents on garbage collection.
+        db_path = Path(tempfile.mkdtemp(prefix="amos-bench-")) / "amos.sqlite3"
+    elif db_path is None:
         temp_dir = tempfile.TemporaryDirectory(prefix="amos-bench-")
         db_path = Path(temp_dir.name) / "amos.sqlite3"
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,13 +268,15 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "max_items": args.max_items,
                 "run_policy": False,
             }
-            op_started = time.perf_counter()
-            packet = amos.retrieve_packet(**request)
-            retrieve_cold_latencies.append(_duration_ms(op_started))
-            item_counts.append(len(packet.get("items", [])))
-            op_started = time.perf_counter()
-            amos.retrieve_packet(**request)
-            retrieve_warm_latencies.append(_duration_ms(op_started))
+            for attempt in range(2):
+                op_started = time.perf_counter()
+                packet = amos.retrieve_packet(**request)
+                elapsed = _duration_ms(op_started)
+                hit = packet["degradation"]["request_execution"]["cache_hit"]
+                samples = retrieve_warm_latencies if hit else retrieve_cold_latencies
+                samples.append(elapsed)
+                if attempt == 0:
+                    item_counts.append(len(packet["items"]))
 
         deliberation_latencies: list[float] = []
         deliberation_item_counts: list[int] = []
@@ -280,6 +324,8 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
             )
             exact_latencies.append(_duration_ms(op_started))
             exact_found += int(exact.get("found") is True)
+
+        batch = _batch_reads(amos, args.atoms, args.exact_lookups)
 
         frame_latencies: list[float] = []
         resident_unit_counts: list[int] = []
@@ -355,9 +401,13 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
             )
             policy_ms = _duration_ms(policy_started)
 
-        verify_started = time.perf_counter()
-        verify = amos.verify_replay()
-        verify_ms = _duration_ms(verify_started)
+        with amos.store.read_snapshot():
+            verify_started = time.perf_counter()
+            journal = amos.verify_journal_chain()
+            journal_ms = _duration_ms(verify_started)
+            verify_started = time.perf_counter()
+            verify = amos.verify_replay()
+            verify_ms = _duration_ms(verify_started)
 
         db_size = db_path.stat().st_size if db_path.exists() else 0
         wal_path = Path(f"{db_path}-wal")
@@ -386,9 +436,11 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "page_tokens": args.page_tokens,
                 "run_policy": args.run_policy,
                 "db": str(db_path),
+                "db_retained": temp_dir is None,
             },
             "environment": {
                 "python": platform.python_version(),
+                "sqlite": sqlite3.sqlite_version,
                 "platform": platform.platform(),
                 "processor": platform.processor() or "unknown",
                 "cpu_count": os.cpu_count(),
@@ -401,6 +453,9 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "exact_lookup_latency_ms_p50": exact_summary["p50"],
                 "exact_lookup_latency_ms_p95": exact_summary["p95"],
                 "exact_lookup_found": exact_found,
+                **batch,
+                "retrieve_cold_count": len(retrieve_cold_latencies),
+                "retrieve_warm_count": len(retrieve_warm_latencies),
                 "retrieve_cold_latency_ms_p50": retrieve_cold_summary["p50"],
                 "retrieve_cold_latency_ms_p95": retrieve_cold_summary["p95"],
                 "retrieve_warm_latency_ms_p50": retrieve_warm_summary["p50"],
@@ -424,6 +479,8 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "reasoning_page_latency_ms_p50": page_summary["p50"],
                 "reasoning_page_latency_ms_p95": page_summary["p95"],
                 "reasoning_page_avg_source_atoms": _mean(page_source_counts),
+                "verify_journal_ms": round(journal_ms, 3),
+                "verify_journal_status": journal["status"],
                 "verify_replay_ms": round(verify_ms, 3),
                 "memory_policy_ms": round(policy_ms, 3),
                 "db_size_bytes": db_size,
@@ -445,7 +502,7 @@ def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         }
     finally:
         amos.close()
-        if temp_dir is not None and not args.keep_db:
+        if temp_dir is not None:
             temp_dir.cleanup()
     return result
 
@@ -467,7 +524,10 @@ def _markdown(result: dict[str, Any]) -> str:
             f"| Atoms with semantic facets / graph relations | {res['semantic_facet_atoms']} / {res['graph_relation_atoms']} |",
             f"| Exact lookups | {params['exact_lookups']} ({res['exact_lookup_found']} found) |",
             f"| Exact lookup latency p50 / p95 | {res['exact_lookup_latency_ms_p50']} ms / {res['exact_lookup_latency_ms_p95']} ms |",
-            f"| Packet retrievals | {params['retrievals']} cold + {params['retrievals']} warm |",
+            f"| Batch size / repeat calls | {res['batch_atom_count']} / {params['exact_lookups']} |",
+            f"| Writer admissions for first batch / all repeats | {res['batch_first_writer_admissions']} / {res['batch_repeat_writer_admissions']} |",
+            f"| Repeat batch latency p50 / p95 | {res['batch_repeat_latency_ms_p50']} ms / {res['batch_repeat_latency_ms_p95']} ms |",
+            f"| Packet retrievals | {res['retrieve_cold_count']} cold + {res['retrieve_warm_count']} warm |",
             f"| Commit throughput | {res['commit_atoms_per_second']} atoms/s |",
             f"| Commit latency p50 / p95 | {res['commit_latency_ms_p50']} ms / {res['commit_latency_ms_p95']} ms |",
             f"| Cold packet latency p50 / p95 | {res['retrieve_cold_latency_ms_p50']} ms / {res['retrieve_cold_latency_ms_p95']} ms |",
@@ -484,11 +544,13 @@ def _markdown(result: dict[str, Any]) -> str:
             f"| Demand-page latency p50 / p95 | {res['reasoning_page_latency_ms_p50']} ms / {res['reasoning_page_latency_ms_p95']} ms |",
             f"| Forced memory policy run | {res['memory_policy_ms']} ms ({res['memory_policy_status']}) |",
             f"| Maintenance proposals / committed / deferred | {res['maintenance_proposals']} / {res['maintenance_committed']} / {res['maintenance_deferred']} |",
+            f"| Journal verification | {res['verify_journal_ms']} ms ({res['verify_journal_status']}) |",
             f"| {replay_label} | {res['verify_replay_ms']} ms ({res['verify_replay_status']}) |",
             f"| Edges before policy / final | {res['edge_count_before_policy']} / {res['edge_count']} |",
             f"| Final atoms / edges | {res['atom_count']} / {res['edge_count']} |",
             f"| SQLite DB / WAL / SHM / total footprint | {res['db_size_bytes']} / {res['wal_size_bytes']} / {res['shm_size_bytes']} / {res['sqlite_footprint_bytes']} bytes |",
-            f"| Environment | Python {env['python']}; {env['cpu_count']} CPUs; {env['platform']} |",
+            f"| Environment | Python {env['python']}, SQLite {env['sqlite']}, {env['cpu_count']} CPUs, {env['platform']} |",
+            f"| Database | {params['db'] if params['db_retained'] else 'Temporary, removed after run'} |",
         ]
     )
 
@@ -496,14 +558,14 @@ def _markdown(result: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--atoms", type=int, default=100)
-    parser.add_argument("--retrievals", type=int, default=20)
-    parser.add_argument("--exact-lookups", type=int, default=20)
+    parser.add_argument("--retrievals", type=int, default=20, help="number of packet request pairs")
+    parser.add_argument("--exact-lookups", type=int, default=20, help="single lookups and repeats of one canonical batch")
     parser.add_argument("--reasoning-frames", type=int, default=5)
     parser.add_argument("--max-items", type=int, default=16)
     parser.add_argument("--frame-tokens", type=int, default=1600)
     parser.add_argument("--page-tokens", type=int, default=1800)
-    parser.add_argument("--db", default="")
-    parser.add_argument("--keep-db", action="store_true")
+    parser.add_argument("--db", default="", help="create and retain a new SQLite file at this path")
+    parser.add_argument("--keep-db", action="store_true", help="keep the automatically named benchmark database")
     parser.add_argument("--run-policy", action="store_true")
     parser.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
@@ -523,6 +585,13 @@ def main(argv: list[str] | None = None) -> int:
         print(_markdown(result))
     else:
         print(json.dumps(result, indent=2, sort_keys=True))
+    results = result["results"]
+    if (
+        results["verify_journal_status"] != "ok"
+        or results["verify_replay_status"] != "ok"
+        or results["exact_lookup_found"] != args.exact_lookups
+    ):
+        return 1
     return 0
 
 

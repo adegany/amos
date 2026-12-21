@@ -4,6 +4,31 @@ Use one service process per database. Route clients through it. Run the
 commands below from the repository root with Python 3.10 or later. For an
 installed package, `amos` replaces `PYTHONPATH=src python3 -m amos.cli`.
 
+## Upgrading from v0.9.1
+
+The v0.10.0 release keeps the `/v1` routes. Plan the storage and client
+changes before opening an existing database.
+
+1. **Preserve a rollback point.** Stop the old writer and test a backup.
+   Follow [the journal procedure](#upgrade-an-existing-journal) on a copy
+   first. Even the default scheduled policy can create v2 archives. An
+   older binary needs the pre-upgrade backup once that happens.
+2. **Check host rules.** If your application relied on domain-specific
+   search, skill or archival behavior, configure its [startup processor](#keep-host-rules-consistent)
+   on the test copy and on the final service. Confirm expected recall and
+   retention decisions. A generic deployment needs no processor.
+3. **Refresh reasoning frames.** Discard cached descriptors at the upgrade
+   boundary and compile a fresh frame. [Scoped seeds and source binding](developer-guide.md#4a-compile-and-page-coherent-reasoning-memory)
+   can change which items fit a given budget. Check `unknowns` and use
+   the new descriptors for subsequent page loads.
+4. **Check the client before enabling optional writes.** Ordinary keyed
+   transactions still work. Negotiate [prior reads and transaction captures](developer-guide.md#atomic-writes-and-retries)
+   on the serving instance. Continuous workers and bundled captures are
+   independent options.
+
+The [upgrade rehearsal](v1-verification.md#upgrade-and-recall-checks) covers
+a retained legacy journal, a live tail and a retry after conversion.
+
 ## Choose a server profile
 
 For a new instance, choose a dedicated writable directory. The server creates
@@ -108,6 +133,12 @@ curl -fsS "$base/memory-policy"
 | Is work blocked? | In memory policy, check `background_policy_worker`, `maintenance_leases` and effective settings. A recovery lease can defer work. The default lease lasts 180 seconds and the maximum is 900 seconds. |
 | Is the store under pressure? | Capacity reports `pressure_mode`, `used_size_bytes`, `allocated_size_bytes`, `freelist_space_bytes` and `wal_size_bytes`. Check lifecycle and proposal budgets separately before interpreting an archive decision. |
 
+`concurrency.writer_admission.lane_timing.read_effect.count` counts writer
+admissions. Several new receipts from a batch can share one admission.
+[Repeated exact reads](architecture.md#how-a-read-becomes-context) can
+reuse receipts without increasing the count. Measure read volume at the
+client or HTTP layer.
+
 When enabled, `GET /v1/health/capacity` includes `continuous_maintenance`.
 Counters restart with the process. Compare `errors` and `last_error` with
 `deferred`, `stale` and `running`. The value of `completed` depends on the worker.
@@ -140,9 +171,10 @@ even before an explicit conversion. A v1-only binary cannot read v2 archives.
    WAL data. Test the restore in isolation. Keep external evidence separately.
    Allow room for new chunks and the WAL. A database file copied alone while
    writers are active can omit committed data.
-3. Set `db` to the existing file in a fresh shell. Use the new checkout. Check the first
-   verification result before continuing. Rehearse the commands on the
-   independent copy first.
+3. Set `db` to the existing file in a fresh shell. Use the new checkout.
+   Rehearse the commands on the independent copy first. If the deployment
+   uses a processor, include `--maintenance-processor "$PROCESSOR"` before
+   each subcommand.
 
 ```sh
 export PYTHONPATH=src
@@ -150,7 +182,9 @@ db="/path/to/existing/amos.sqlite3"
 test -s "$db" && python3 -m amos.cli --db "$db" verify
 ```
 
-4. If both checks pass, convert the retained archives and verify again.
+4. Confirm that `journal.status` and `replay.status` are both `ok` at the
+   same graph version. Save `journal.journal_head` and `journal.graph_version`
+   for comparison. Then convert the retained archives and verify again.
 
 ```sh
 python3 -m amos.cli --db "$db" upgrade-journal &&

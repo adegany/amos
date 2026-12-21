@@ -1,4 +1,4 @@
-"""The HTTP calls used by the two introductory examples. Python standard library."""
+"""Standard-library HTTP client shared by the introductory examples."""
 
 import json
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ class Memory:
     actor: str
     scope: dict
 
-    def _post(self, operation, body):
+    def post(self, operation, body):
         request = Request(
             f"{self.base_url}/v1/{operation}",
             data=json.dumps(body).encode(),
@@ -24,7 +24,7 @@ class Memory:
         # The host supplies a globally unique source event ID, stable across retries.
         evidence_id = f"evidence:{source_ref}"
         access = {"visibility": [self.actor]}
-        return self._post("memory-transactions:commit", {
+        return self.post("memory-transactions:commit", {
             "actor": self.actor,
             "scope": self.scope,
             "idempotency_key": source_ref,
@@ -44,7 +44,7 @@ class Memory:
         })
 
     def recall(self, atom_type, **fields):
-        packet = self._post("packets:retrieve", {
+        packet = self.post("packets:retrieve", {
             "requester": self.actor,
             "scope": self.scope,
             "type_filter": [atom_type],
@@ -55,7 +55,7 @@ class Memory:
         return packet["items"]
 
     def evidence(self, evidence_id):
-        return self._post("evidence:get", {
+        return self.post("evidence:get", {
             "requester": self.actor,
             "scope": self.scope,
             "evidence_id": evidence_id,

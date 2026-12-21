@@ -51,7 +51,7 @@ def evaluate(db):
 
     reasoning.utc_now = lambda: "2026-12-14T15:01:20.100000Z"
     db.retrieval._seconds_since = lambda stamp: 600
-    args = dict(scope={"namespace": "public"}, requester="me", run_policy=False)
+    args = {"scope": {"namespace": "public"}, "requester": "me", "run_policy": False}
     out = {}
     with request_context(
         deadline_epoch_seconds=None, request_id="replay", record_read_effects=False
@@ -131,6 +131,9 @@ def main():
     parser.add_argument("baseline", type=Path, help="baseline AMOS source checkout")
     args = parser.parse_args()
     current = Path(__file__).resolve().parents[1]
+    # A missing tree could silently import the candidate from PYTHONPATH.
+    if not (args.baseline / "src" / "amos" / "__init__.py").is_file():
+        parser.error("baseline must contain src/amos/__init__.py")
     with tempfile.TemporaryDirectory(prefix="amos-compare-") as work:
         work = Path(work)
 
@@ -159,15 +162,18 @@ def main():
             run(root, path, output, "read")
             results.append(json.loads(output.read_text()))
         old, new = results
-        mismatches = [k for k in old if old[k] != new.get(k)]
+        mismatches = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+
+        def page_count(cases):
+            return sum(len(v[1]) for k, v in cases.items() if k.startswith("frame-"))
+
         print(
             json.dumps(
                 {
                     "cases": len(old),
                     "mismatches": mismatches,
-                    "pages": sum(
-                        len(v[1]) for k, v in old.items() if k.startswith("frame-")
-                    ),
+                    "pages": page_count(old),
+                    "candidate_pages": page_count(new),
                 }
             )
         )

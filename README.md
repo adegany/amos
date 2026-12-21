@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-pytest-blue.svg)](tests)
 [![Storage](https://img.shields.io/badge/SQLite-WAL-lightgrey.svg)](docs/architecture.md)
-[![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#current-status)
+[![Release](https://img.shields.io/badge/release-v0.10.0--beta-orange.svg)](https://github.com/adegany/amos/releases/tag/v0.10.0)
 
 **AMOS (Agent Memory Operating System)** lets an agent remember a decision,
 find the evidence behind it and apply what worked on a previous run. It stores
@@ -19,22 +19,32 @@ particular feed. On its next run it can retrieve the successful outcome,
 cite the original observation and use the delimiter on a new file. The worker
 owns the decision to act. AMOS owns the memory and its provenance.
 
+**Upgrading from v0.9.1?** Read the [upgrade checklist](docs/operations.md#upgrading-from-v091)
+before starting a writer. The HTTP API stays at `/v1`, but new journal
+archives require a compatible reader.
+
 ## Quick start
 
-Run either example from a checkout with Python 3.10 or later. Each uses a
-temporary database and restarts its own loopback service. Both use the
-standard library and run without a model or API key.
+Run any example from the repository root with Python 3.10 or later. Each
+starts a loopback service on a free port, restarts it on the same temporary
+database and checks the result. No model, API key or package installation
+is required.
 
 ```sh
 PYTHONPATH=src python3 -m usage_examples.preference_continuity
 PYTHONPATH=src python3 -m usage_examples.successful_action_recall
+PYTHONPATH=src python3 -m usage_examples.project_save
 ```
 
-The first reminder changes from `02:30 PM` to `14:30`. The second example
-recalls Harbor's tab delimiter, imports SKU `H2` and prints the evidence for
-that choice. [Follow the HTTP calls](usage_examples/README.md#copy-the-write-and-read)
-or [try the Mirror Agent](usage_examples/mirror_agent/README.md) for a complete
-agent with reasoning, self-models and maintenance.
+| Example | What to look for |
+| --- | --- |
+| [Preference continuity](usage_examples/preference_continuity.py) | The reminder changes from `02:30 PM` to `14:30` and cites the user's words. |
+| [Successful action recall](usage_examples/successful_action_recall.py) | The importer reuses Harbor's tab delimiter, accepts SKU `H2` and cites the successful run. |
+| [Project save](usage_examples/project_save.py) | A retry returns the original receipt. A competing edit gets HTTP 409 and leaves revision 2 intact. |
+
+[Follow the HTTP calls](usage_examples/README.md#copy-the-write-and-read)
+or [try Mirror Agent](usage_examples/mirror_agent/README.md) for an agent
+with reasoning, self-models and maintenance.
 
 ### Write, reopen and verify a store
 
@@ -136,17 +146,26 @@ need to recover older payloads beyond the local retention window.
 
 ## Current status
 
-The alpha **v1-local** profile uses one SQLite database per service. It ships
+The **v1-local** profile uses one SQLite database per service. It ships
 with a Python API, a CLI and a standard-library HTTP server. PostgreSQL DDL
 describes a future backend. Multi-process writing, replication and external
 archive management remain outside this profile.
 
-The [mixed project trial](docs/amos-project-directory.md#mixed-writes-and-reads)
-completed 1,800 calls at 20 calls/s with a project-save p95 of 31.32 ms on
-generated data. The two one-minute trials at 100 calls/s exceeded the backlog
-limit. These results depend on project size, client behavior and worker
-settings. They establish neither a sustained production rate nor a 10× gain
-across workloads. [Reproduce the benchmark and compare workloads](docs/v1-verification.md#performance-evidence)
+### Run the benchmark
+
+```sh
+python3 benchmarks/benchmark_amos.py --atoms 100 --run-policy --markdown
+```
+
+This creates a temporary store, measures writes and reads, runs maintenance
+and checks both the journal and replay. In the [v0.10.0 local run](benchmarks/README.md#local-results-for-v0100),
+the first 16-atom batch recorded one feedback receipt. Its 20 identical
+repeats reused that receipt without joining the writer queue.
+
+For HTTP workloads, see the [project driver](benchmarks/README.md#project-workloads)
+and [performance evidence](docs/v1-verification.md#performance-evidence).
+The earlier mixed project trials exceeded the queue limit at 100 calls/s.
+Sustained production capacity remains unverified.
 
 ## Integrate AMOS with Codex or Claude
 

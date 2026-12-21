@@ -118,6 +118,8 @@ read/query profile:
   composite service reads use one revision-pinned WAL snapshot
   a read snapshot never upgrades to a write transaction
   cache and feedback writes are coalesced into one short post-snapshot effect
+  receipt-only reads skip that effect for an existing receipt with matching
+  packet ID, graph version and feedback contents in the pinned snapshot
   associative retrieval bounds its payload scan, unions full-index lexical and
   graph candidates, and reports candidate_scan_truncated when latent recall is
   operating over a bounded hot subset
@@ -873,7 +875,8 @@ POST /v1/canonical-records:batch-get
 
 POST /v1/evidence:batch-get
   accepts evidence_ids (at most 128), scope, requester, target_processor
-  returns individual exact-evidence packets from one revision-pinned snapshot
+  returns one exact-evidence packet per distinct input ID in first-seen
+  order from one revision-pinned snapshot
   enforces the ordinary scope/access checks per record; omissions remain explicit
   does not run policy work; feedback retention remains enabled by default
   X-AMOS-Read-Purpose: observation uses one reserved read connection and skips

@@ -44,6 +44,7 @@ Status terms:
 | Incremental snapshots, sealing, ownership, corruption and interrupted publication | `src/amos/journal_chunks.py`, `src/amos/journal_fold.py`, `src/amos/store.py` | `tests/test_journal_partitions.py`, `tests/test_continuous_maintenance.py` |
 | Workload validation and regression checks | `benchmarks/project_load.py`, `benchmarks/check_load.py` | `tests/test_scale_load.py`, `tests/test_scale_gate.py`, `tests/test_benchmark.py` |
 | HTTP and CLI adapters | `src/amos/http_api.py`, `src/amos/cli.py` | `tests/test_cli_http.py` |
+| Restart examples, cited evidence, guarded saves and stale edits | [HTTP examples](../usage_examples/README.md) | `tests/test_usage_examples.py` |
 | Mirror Agent reference integration | `usage_examples/mirror_agent/mirror_agent_demo.py`, `usage_examples/mirror_agent/mirror_agent_ui.py` | `tests/test_mirror_agent_demo.py` (packets, frames/pages, exact lookup, canonical graph metadata, governed proposals, truthful feedback, browser endpoints) |
 | JSON Schema artifacts | `schemas/*.schema.json`, dependency-free runtime mirror in `src/amos/schemas.py` | `tests/test_schema_and_mutations.py::test_runtime_enforces_typed_payload_contracts`, `tests/test_schema_and_mutations.py::test_runtime_enforces_json_schema_property_types_and_score_bounds` |
 | Canonical interaction continuity | `src/amos/continuity_service.py`, `schemas/memory_transaction.schema.json`, `schemas/memory_head.schema.json`, `schemas/cognitive_workspace.schema.json`, `schemas/interaction_projection.schema.json` | `tests/test_continuity.py` |
@@ -68,16 +69,36 @@ Status terms:
 | SMP and processor packs | Implemented | Deterministic proposal envelopes, review gates, low-risk auto-commit policy, and external processor loading are tested. |
 | Memory policy | Implemented | Scheduled and forced policy, cleanup, distillation, and opt-in model, journal and idempotency workers are covered. Independent workers respect admission and policy checks. |
 | Concurrency | Implemented for one process | Tests cover pinned reads, deadlines, FIFO writer admission, single-flight scheduled policy, bounded cleanup and safe model publication when text changes. The store can publish an earlier coherent model and identify it as stale. |
-| Performance | Evidence plus bounded smoke checks | `benchmarks/benchmark_amos.py` measures canonical writes, exact lookup, cold/warm recall, deliberation, root-provenance analysis, frames and pages, maintenance, replay, and the complete SQLite DB/WAL/SHM footprint. `tests/test_benchmark.py` requires deliberation and root-provenance p95 latency below one second on a 24-atom workload. Production-scale acceptance thresholds are planned. |
+| Performance | Evidence plus bounded smoke checks | The [local benchmark](../benchmarks/README.md) measures writes, exact and repeated batch reads, cache hits and misses, deliberation, provenance, frames, pages, maintenance, journal verification, replay and SQLite file sizes. `tests/test_benchmark.py` checks writer admissions and requires deliberation and provenance p95 below one second on a 24-atom workload. |
 | Observability | Implemented with declared constants | Health, capacity, index freshness, retrieval outcomes, and deletion residuals are reportable. Projection lag is fixed at zero for the transactional single-process profile. |
 | Procedure policy | Implemented | Procedures are advisory; autonomous execution is denied by default. |
 | LLM reviewer default | Implemented | Disabled and non-authoritative by default. |
 | Durable-agent identity | Documentation contract | Agent identity is distinct from processor/model identity; dedicated runtime enforcement remains integration work. |
 
+## Upgrade and recall checks
+
+The v0.10.0 rehearsal used a disposable store written by v0.9.1. After
+four eight-event compactions and six more writes, the store contained 38
+events. It retained two full segments, two snapshots and 16 compact receipts.
+The [offline conversion](operations.md#upgrade-an-existing-journal) converted
+both retained segments and both snapshots. A second pass converted zero.
+The journal head and graph version matched before and after. A keyed retry
+kept version 38. Recovery from the preceding snapshot reproduced the latest
+state. A new write passed journal and replay checks at version 39.
+
+The [recall comparison](../benchmarks/README.md#compare-recall) matched
+all four packet cases against v0.9.1. All 16 frame cases differed. The
+fixture requests source binding and half the cases require scoped seeds.
+The new descriptors carry source digests and scoped discovery limits the
+eligible records. Across the tested budgets the previous build exposed 28
+pages and this build exposed 22. These counts describe what fit in the
+frames. They do not measure answer quality. Against the pre-release source
+at `9c99c18`, all 20 cases and 22 pages matched.
+
 ## Performance evidence
 
 Run a small local measurement in a fresh checkout. The benchmark creates a
-temporary store by default. Only use a disposable path if passing `--db`.
+temporary store by default. Use a new file if passing `--db`.
 
 ```sh
 python3 benchmarks/benchmark_amos.py --atoms 24 --retrievals 2 \
@@ -88,6 +109,10 @@ This measures the **in-process API**. Add `--run-policy` to time a forced
 maintenance pass. It does not exercise HTTP, concurrent callers or continuous
 workers. Record the database size, fixture, machine, model configuration and
 load before comparing latency across runs.
+
+See the [v0.10.0 results and commands](../benchmarks/README.md#local-results-for-v0100)
+for a 100-atom run with maintenance, including receipt reuse and the final
+storage footprint.
 
 The [project workload guide](../benchmarks/README.md#project-workloads)
 describes the optional client driver required for end-to-end loopback tests.

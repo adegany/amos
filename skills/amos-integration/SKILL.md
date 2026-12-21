@@ -5,10 +5,11 @@ description: Assess or integrate the Agent Memory Operating System (AMOS) for cr
 
 # Integrate AMOS into a project
 
-Start with the example closest to the user's pain. For a fit assessment, read its write and read functions. For a hands-on trial, run it from an AMOS checkout with Python 3.10+. Both examples use one atomic write per observation, scoped recall, and an exact evidence lookup to explain the result.
+Start with the example closest to the user's workflow. For a fit assessment, read its write and read functions. For a hands-on trial, run it from an AMOS checkout with Python 3.10+. Each example restarts a temporary service and verifies persisted evidence.
 
 - A user wants the agent to honor a rule in a later session. Run `PYTHONPATH=src python3 -m usage_examples.preference_continuity`. [Preference continuity](https://github.com/adegany/amos/blob/main/usage_examples/preference_continuity.py)
 - A worker needs the settings that succeeded for a particular feed. Run `PYTHONPATH=src python3 -m usage_examples.successful_action_recall`. [Successful action recall](https://github.com/adegany/amos/blob/main/usage_examples/successful_action_recall.py)
+- A project editor must retry a save without duplicating it or overwriting another edit. Run `PYTHONPATH=src python3 -m usage_examples.project_save`. [Project save](https://github.com/adegany/amos/blob/main/usage_examples/project_save.py)
 
 Use the small HTTP client and before/after checks to adapt one behavior. Reach for Mirror Agent when the project needs to see several AMOS capabilities working together. [Usage guide](https://github.com/adegany/amos/blob/main/usage_examples/README.md) · [Mirror Agent](https://github.com/adegany/amos/tree/main/usage_examples/mirror_agent)
 
@@ -22,6 +23,7 @@ For a fit assessment, keep the project read-only. Name the producer and consumer
 | --- | --- |
 | Look up a record already in AMOS by ID | Keep the existing producer. Use `POST /v1/atoms:get` or `POST /v1/evidence:get`. For presentation-only reads, `POST /v1/canonical-records:batch-get` and `POST /v1/evidence:get` support `X-AMOS-Read-Purpose: observation` to avoid recording retrieval feedback. |
 | Recall a fact, preference, or observed outcome on a later task | Write the evidence and its typed atom together with `POST /v1/memory-transactions:commit`. If a separate producer already captured the evidence, cite its ID in `POST /v1/atoms:commit`. Retrieve with `POST /v1/packets:retrieve` using cues or typed payload filters. |
+| Save a project edited by several clients | Use `POST /v1/canonical-records:batch-get` to read the head and payload together. Commit the successor with the expected reference, head version and a stable operation key. Retry an uncertain outcome with the original request. Reload on a version conflict. |
 | Resume a conversation with exact turn order | Read the previous head with `POST /v1/memory-heads:get`. Append each immutable `interaction_event` and its matching `interaction_stream` head update in one `POST /v1/memory-transactions:commit`, binding the next sequence and reply reference to that head. Use `POST /v1/interaction-projections:compile` for a transcript or `POST /v1/cognitive-workspaces:compile` for bounded context anchored on a turn. Version interpreted thread state separately when needed. |
 | Explain how a decision arose, including conflicting or superseded evidence | Compile a frame with `POST /v1/reasoning-frames:compile`. Load detail with `POST /v1/reasoning-pages:load` using the returned descriptor, frame ID, revision, and original access context. Recompile on HTTP 409 `stale_revision`. |
 | Coordinate multiple agents or recall an agent's own experience | Share one logical service. Give each durable agent a stable `agent_id` across model changes. Set `target_processor` to the current role. Use `POST /v1/shared-views:retrieve` for shared coordination, `POST /v1/self-awareness:retrieve` for a self-model, or `POST /v1/agentic-recall:retrieve` for past actions and outcomes. |
